@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Inkling 2 reads images**: `image_url` parts (chat completions), `image`
+  blocks (Anthropic) and `input_image` (Responses) now reach Inkling 2's
+  vision encoder, in user messages and in tool results, at their place among
+  the text. `mlxh chat` offers `/image` for it. An image costs about one
+  token per 40×40 pixels and counts toward the prompt limit; one over
+  `max_image_pixels` is scaled down to fit. The prompt cache tells two
+  images of the same size apart, and a follow-up turn only encodes images it
+  has not processed yet. For this model an audio part, an image in a system
+  or assistant message, and an image that cannot be read are a 400 saying
+  so; before, an image was a 400 and audio was ignored. A checkpoint
+  converted without its vision encoder still answers images with a 400.
+- A request refused for its prompt (over the limit) no longer leaves its
+  decoded images behind in the temporary directory.
+
 ## v0.2.4 — 2026-11-27
 
 - **Prompt limit per model**: the fixed 8192-token cap is gone. Each model

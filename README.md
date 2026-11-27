@@ -15,8 +15,8 @@ Supports these model families:
   loaded through the runtime code bundled inside the pack.
 - **Stock MLX models** (anything `mlx_vlm` / `mlx_lm` loads, e.g. most of
   `mlx-community/*`).
-- **Inkling 2 Mini** (`mlx-community/Inkling-2-Mini-4bit`) — text, reasoning
-  and tool calls, from its own runtime: `mlxh inkling install`.
+- **Inkling 2 Mini** (`mlx-community/Inkling-2-Mini-4bit`) — text and images
+  in, reasoning and tool calls, from its own runtime: `mlxh inkling install`.
 - **Local image generation** with MFLUX: FLUX.1 Schnell, FLUX.2 Klein 4B, and
   Qwen Image 2512. See [image generation](docs/IMAGES.md).
 
@@ -98,7 +98,7 @@ Set persistently with `mlxh config <key> <value>`, or per run with
 | `prompt_cache` | true | reuse KV blocks across requests — same-prefix follow-ups skip reprocessing (agents: 4-20x faster TTFT) |
 | `prompt_cache_gb` | 0 | byte cap for the text-model prefix cache (LRU); 0 = auto: 25% of the memory limit, or 20% of RAM when no limit is set |
 | `thinking` | auto | model reasoning: `auto` (model default), `on`, `off` |
-| `max_image_pixels` | 4194304 | image width × height ceiling (also subject to model limits) |
+| `max_image_pixels` | 4194304 | image width × height ceiling (also subject to model limits). For Inkling 2 it also applies to images sent in: a larger one is scaled down to fit |
 | `image_steps` | 0 | image denoising steps; 0 uses the selected model's MFLUX default, maximum 100 |
 | `worker_idle_timeout_s` | 300 | manager only: unload an idle worker after this many seconds; 0 unloads immediately |
 

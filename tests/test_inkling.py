@@ -75,10 +75,13 @@ def test_inkling_loads_with_mlx_lm_not_mlx_vlm(tmp_path, monkeypatch):
     import types
     # stand-ins: the unit job runs without MLX
     monkeypatch.setitem(sys.modules, "mlx_lm", types.SimpleNamespace(load=lambda path: ("model", "tok")))
+    monkeypatch.setitem(sys.modules, "mlx_lm.processors", types.SimpleNamespace(
+        load_processor=lambda config: ("processor for", config["model_type"])))
     monkeypatch.setitem(sys.modules, "mlx_vlm", types.SimpleNamespace(
         load=lambda path: pytest.fail("mlx-vlm asked")))
     runner = loader.load_runner(tmp_path)
     assert isinstance(runner, loader.InklingRunner)
+    assert runner.processor == ("processor for", "inkling2_loop")
     assert isinstance(runner.output_parser(), InklingParser)
 
 

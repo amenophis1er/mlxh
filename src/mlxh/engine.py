@@ -22,10 +22,16 @@ if TYPE_CHECKING:
     from .images import ImageEditRequest, ImageGenerationRequest
 
 from . import prompt_cap
-from .loader import PromptTimeout, load_runner
+from .loader import PromptError, PromptTimeout, load_runner
 from .toolcalls import QWEN_XML
 
 MAX_DECODED_IMAGE = 25 * 1024 * 1024
+AUDIO_PARTS = ("input_audio", "audio", "audio_url")
+
+
+def _unlink(paths):
+    for path in paths:
+        Path(path).unlink(missing_ok=True)
 
 
 class EngineError(Exception):
@@ -256,6 +262,8 @@ class InferenceEngine(EngineLifecycle):
             print(f"Loading {self.model_id} from {self.model_path}...", flush=True)
             started = time.perf_counter()
             self.runner = load_runner(self.model_path)
+            if hasattr(self.runner, "max_image_pixels"):
+                self.runner.max_image_pixels = self.settings.get("max_image_pixels")
             if (self.settings["prompt_cache"]
                     and getattr(self.runner, "supports_cache", False)):
                 self._enable_prompt_cache()
@@ -416,41 +424,55 @@ class InferenceEngine(EngineLifecycle):
             "outcome": terminal.outcome,
         }
 
+    def _image_file(self, part, tmp_files):
+        """The local file of an image part; a data: URL is written to one."""
+        if not self.supports_images:
+            raise EngineError(400, "this model does not support images")
+        url = part.get("image_url", {}).get("url", "")
+        if url.startswith("data:"):
+            try:
+                payload = base64.b64decode(url.split(",", 1)[1], validate=True)
+            except (IndexError, binascii.Error):
+                raise EngineError(400, "Malformed data: image URL") from None
+            if len(payload) > MAX_DECODED_IMAGE:
+                raise EngineError(413, "image is larger than the 25 MiB limit")
+            file = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+            file.write(payload)
+            file.close()
+            tmp_files.append(file.name)
+            return file.name
+        if Path(url).is_file():
+            return url
+        raise EngineError(400, "image_url must be a data: URL or a local file path")
+
+    def _content(self, parts, images, tmp_files):
+        """A message's content parts as the runner takes them: their text, or
+        (a runner whose template places images itself) the parts in order,
+        each image an image_url part naming its local file. Audio reaches
+        such a template by type alone, for it to turn down; nothing here
+        plays it."""
+        texts, kept = [], []
+        for part in parts:
+            kind = part.get("type")
+            if kind == "text":
+                texts.append(part.get("text", ""))
+                kept.append({"type": "text", "text": texts[-1]})
+            elif kind == "image_url":
+                images.append(self._image_file(part, tmp_files))
+                kept.append({"type": "image_url", "image_url": {"url": images[-1]}})
+            elif kind in AUDIO_PARTS:
+                kept.append({"type": kind})
+        if getattr(self.runner, "content_parts", False) and len(kept) > len(texts):
+            return kept
+        return "\n".join(texts)
+
     def _extract_messages(self, raw_messages):
         messages, images, tmp_files = [], [], []
         try:
             for message in raw_messages:
                 content = message.get("content", "")
                 if isinstance(content, list):
-                    texts = []
-                    for part in content:
-                        if part.get("type") == "text":
-                            texts.append(part.get("text", ""))
-                        elif part.get("type") == "image_url":
-                            if not self.supports_images:
-                                raise EngineError(400, "this model does not support images")
-                            url = part.get("image_url", {}).get("url", "")
-                            if url.startswith("data:"):
-                                try:
-                                    payload = base64.b64decode(
-                                        url.split(",", 1)[1], validate=True
-                                    )
-                                except (IndexError, binascii.Error):
-                                    raise EngineError(400, "Malformed data: image URL") from None
-                                if len(payload) > MAX_DECODED_IMAGE:
-                                    raise EngineError(413, "image is larger than the 25 MiB limit")
-                                file = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-                                file.write(payload)
-                                file.close()
-                                images.append(file.name)
-                                tmp_files.append(file.name)
-                            elif Path(url).is_file():
-                                images.append(url)
-                            else:
-                                raise EngineError(
-                                    400, "image_url must be a data: URL or a local file path"
-                                )
-                    content = "\n".join(texts)
+                    content = self._content(content, images, tmp_files)
                 normalized = {"role": message.get("role", "user"),
                               "content": content or ""}
                 if message.get("tool_calls"):
@@ -473,8 +495,7 @@ class InferenceEngine(EngineLifecycle):
                         normalized[key] = message[key]
                 messages.append(normalized)
         except BaseException:
-            for path in tmp_files:
-                Path(path).unlink(missing_ok=True)
+            _unlink(tmp_files)
             raise
         return messages, images, tmp_files
 
@@ -487,10 +508,14 @@ class InferenceEngine(EngineLifecycle):
         if thinking is None:
             thinking = {"on": True, "off": False}.get(self.settings["thinking"])
         fmt = getattr(self.runner, "tool_format", QWEN_XML)
-        prompt = self.runner.template(
-            fmt.prepare_history(messages), num_images=len(images), tools=request.tools,
-            thinking=thinking, effort=request.reasoning_effort,
-        )
+        try:
+            prompt = self.runner.template(
+                fmt.prepare_history(messages), num_images=len(images), tools=request.tools,
+                thinking=thinking, effort=request.reasoning_effort,
+            )
+        except PromptError as exc:
+            _unlink(tmp_files)
+            raise EngineError(400, str(exc)) from None
         own_parser = getattr(self.runner, "output_parser", None)
         reasoning_parser = own_parser() if own_parser else ReasoningParser(
             isinstance(prompt, str) and prompt.rstrip().endswith("<think>")
@@ -499,6 +524,7 @@ class InferenceEngine(EngineLifecycle):
         if cap.tokens:
             n_prompt = len(prompt) if isinstance(prompt, (list, tuple)) else len(prompt) // 4
             if n_prompt > cap.tokens:
+                _unlink(tmp_files)
                 raise EngineError(
                     400,
                     f"prompt is ~{n_prompt:,} tokens, over this model's limit of "
@@ -543,8 +569,7 @@ class InferenceEngine(EngineLifecycle):
                         compute_logprobs(response, values, request.logprobs, mx)
                 yield response
         finally:
-            for path in tmp_files:
-                Path(path).unlink(missing_ok=True)
+            _unlink(tmp_files)
             done = int(getattr(last, "generation_tokens", 0) or 0)
             cached = int(getattr(last, "cached_tokens", 0) or 0)
             print(f"[gen] end: {done} tokens in {time.perf_counter() - started:.1f}s"

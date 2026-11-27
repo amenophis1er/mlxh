@@ -27,6 +27,8 @@ def _content_to_parts(content):
                 url = url.get("url", "")
             if url:
                 parts.append({"type": "image_url", "image_url": {"url": url}})
+        elif kind == "input_audio":  # no payload: the engine only says which models refuse it
+            parts.append({"type": "input_audio"})
     return parts
 
 

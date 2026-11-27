@@ -261,7 +261,7 @@ def test_non_trimmable_failed_or_unsound_requests_store_no_snapshot(linear, monk
 def test_non_trimmable_failed_prefill_keeps_earlier_entries(linear, monkeypatch):
     run(linear, [1, 2, 3, 4])
 
-    def failing(self, cache, tokens, step=2048, deadline=None):
+    def failing(self, cache, tokens, step=2048, deadline=None, embeddings=None):
         raise RuntimeError("metal oom")
 
     monkeypatch.setattr(TextRunner, "_prefill_snapshot", failing)
@@ -513,3 +513,108 @@ def test_snapshot_prefill_past_its_deadline_stops_between_chunks(linear, monkeyp
     with pytest.raises(PromptTimeout):
         list(linear.stream([1, 2, 3, 4, 50, 51, 5, 6], max_tokens=2, deadline=123.0))
     assert stored_keys(linear) == before, "a prompt that timed out stores nothing"
+
+
+# --- prompts with images: their own cache key, embeddings in place of tokens ---
+
+IMG = 9
+
+
+class Seeing(TextRunner):
+    """A runner whose prompts may carry images: one embedding row per token
+    still to process, each row the token it stands for."""
+
+    def _embeddings(self, prompt, cached):
+        import mlx.core as mx
+        if not getattr(prompt, "images", None):
+            return None
+        return mx.array(list(prompt[cached:]))[:, None]
+
+
+class SeeingModel(Model):
+    def __init__(self):
+        super().__init__(trimmable=False)
+        self.embedded = []
+
+    def __call__(self, inputs, cache, input_embeddings=None):
+        if input_embeddings is not None:
+            self.embedded.append(input_embeddings[0, :, 0].tolist())
+        super().__call__(inputs, cache)
+
+
+def picture(image_id, tail=(4, 5)):
+    tokens = [1, IMG, IMG, IMG, *tail]
+    return loader.ImagePrompt(tokens, [1, image_id, image_id, image_id, *tail], [(1, 4, "px")])
+
+
+@pytest.fixture
+def seeing(monkeypatch):
+    fake_stream_generate.calls, fake_stream_generate.embedded = [], []
+
+    def stream_generate(model, tokenizer, prompt, **kwargs):
+        rows = kwargs.pop("input_embeddings", None)
+        fake_stream_generate.embedded.append(None if rows is None else rows[:, 0].tolist())
+        return fake_stream_generate(model, tokenizer, prompt, **kwargs)
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", stream_generate)
+    monkeypatch.setattr(cache_mod, "make_prompt_cache", lambda model: [FakeLinear(), FakeKV()])
+    r = Seeing(SeeingModel(), Tokenizer())
+    r.enable_cache(max_bytes=10**9)
+    return r
+
+
+def test_an_image_prompt_is_stored_under_its_image_key(seeing):
+    run(seeing, picture(-7))
+    assert stored_keys(seeing) == [[1, -7, -7, -7, 4], [1, -7, -7, -7, 4, 5, 100, 101]]
+
+
+def test_image_tokens_are_processed_as_embeddings(seeing):
+    run(seeing, picture(-7))
+    assert seeing.model.calls == [[1, IMG, IMG, IMG, 4]]       # the snapshot prefill
+    assert seeing.model.embedded == [[1, IMG, IMG, IMG, 4]]
+    assert fake_stream_generate.calls == [[5]]                 # then the last token
+    assert fake_stream_generate.embedded == [[5]]
+
+
+def test_the_same_image_hits_and_another_of_the_same_size_misses(seeing):
+    run(seeing, picture(-7))
+    again = run(seeing, picture(-7, tail=(4, 6)))
+    other = run(seeing, picture(-8, tail=(4, 6)))
+    assert again[0].cached_tokens == 5 and again[0].prompt_tokens == 6
+    assert other[0].cached_tokens == 0
+    assert fake_stream_generate.calls[-2:] == [[6], [6]]
+    assert seeing.model.calls[-1] == [1, IMG, IMG, IMG, 4]     # the other image: all of it again
+
+
+def test_a_cached_image_needs_no_embeddings(seeing):
+    seeing._embeddings = lambda prompt, cached: None if cached >= 4 else pytest.fail("encoded")
+    seeing.prompt_cache.insert_cache(
+        seeing._cache_key, [1, -7, -7, -7, 4], cache_mod.make_prompt_cache(seeing.model),
+        cache_type="user")
+    run(seeing, picture(-7, tail=(4, 6)))
+    assert fake_stream_generate.embedded == [None]
+
+
+def test_an_image_prompt_works_without_the_cache(seeing, monkeypatch):
+    seen = []
+
+    def stream_generate(model, tokenizer, prompt, **kwargs):
+        seen.append((list(prompt), kwargs["input_embeddings"][:, 0].tolist()))
+        yield Resp(100, len(prompt), "stop")
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", stream_generate)
+    seeing.prompt_cache = None
+    run(seeing, picture(-7))
+    assert seen == [([1, IMG, IMG, IMG, 4, 5], [1, IMG, IMG, IMG, 4, 5])]
+
+
+def test_text_prompts_never_ask_for_embeddings(linear, monkeypatch):
+    seen = {}
+
+    def spying(model, tokenizer, prompt, **kwargs):
+        seen.update(kwargs)
+        return fake_stream_generate(model, tokenizer, prompt, **kwargs)
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", spying)
+    run(linear, [1, 2, 3, 4])
+    assert "input_embeddings" not in seen

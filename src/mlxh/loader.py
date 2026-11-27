@@ -8,7 +8,9 @@ Two families are supported behind one Runner interface:
 
 import copy
 import functools
+import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -33,6 +35,23 @@ class PromptTimeout(Exception):
     def __init__(self, processed=None, total=None):
         super().__init__("prompt processing timed out")
         self.processed, self.total = processed, total
+
+
+class PromptError(ValueError):
+    """The request cannot be made into a prompt for this model: its template
+    turns the conversation down, or an image cannot be read."""
+
+
+class ImagePrompt(list):
+    """Prompt tokens, some of them standing for images.
+
+    cache_key: the tokens with each image's placeholders replaced by an id
+    of that image, since two images of one size give the same tokens.
+    images: (first placeholder, token after the last, pixels) per image."""
+
+    def __init__(self, tokens, cache_key, images):
+        super().__init__(tokens)
+        self.cache_key, self.images = cache_key, images
 
 
 def _past(deadline):
@@ -239,12 +258,14 @@ class TextRunner:
         if deadline is not None:
             kwargs["prompt_progress_callback"] = functools.partial(self._still_in_time, deadline)
 
+        source = prompt
         cache, key, cached = None, None, 0
         if self.prompt_cache is not None and not isinstance(prompt, str):
             tokens = list(prompt)
-            cache, prompt, cached = self._fetch_cache(tokens)
+            key = list(getattr(prompt, "cache_key", tokens))
+            cache, _, cached = self._fetch_cache(key)
+            prompt = tokens[cached:]
             kwargs["prompt_cache"] = cache
-            key = list(tokens)
             if cached:
                 self.cache_hits += 1
                 self.cached_tokens_total += cached
@@ -254,11 +275,17 @@ class TextRunner:
         snapshot, prefill_s = None, 0.0
         completed = False
         try:
+            embeddings = self._embeddings(source, cached)
             if key is not None and self._wants_snapshot(cache, prompt, key):
                 started = time.perf_counter()
-                snapshot = (key[:-1], self._prefill_snapshot(cache, prompt[:-1], deadline=deadline))
+                head, last = ((None, None) if embeddings is None
+                              else (embeddings[:-1], embeddings[-1:]))
+                snapshot = (key[:-1], self._prefill_snapshot(
+                    cache, prompt[:-1], deadline=deadline, embeddings=head))
                 prefill_s = time.perf_counter() - started
-                prompt = prompt[-1:]
+                prompt, embeddings = prompt[-1:], last
+            if embeddings is not None:
+                kwargs["input_embeddings"] = embeddings
             for response in stream_generate(
                 self.model, self.tokenizer, prompt, max_tokens=max_tokens, **kwargs
             ):
@@ -287,6 +314,11 @@ class TextRunner:
             if completed and snapshot is not None:
                 self.prompt_cache.insert_cache(self._cache_key, *snapshot, cache_type="user")
 
+    def _embeddings(self, prompt, cached):
+        """What the model takes in place of the tokens after the first
+        `cached`, or None when the tokens say it all."""
+        return None
+
     @staticmethod
     def _wants_snapshot(cache, prompt, key):
         """A trimmable cache is cut back to any prefix of the final entry; one
@@ -304,7 +336,7 @@ class TextRunner:
         if processed < total and _past(deadline):
             raise PromptTimeout(processed, total)
 
-    def _prefill_snapshot(self, cache, tokens, step=2048, deadline=None):
+    def _prefill_snapshot(self, cache, tokens, step=2048, deadline=None, embeddings=None):
         """Process all but the last prompt token, as mlx_lm's generate_step
         does (same chunks, same stream, same wired limit: a miss computes
         exactly what it would uncached), and return a copy of the cache at
@@ -314,7 +346,9 @@ class TextRunner:
         with wired_limit(self.model, [generation_stream]), mx.stream(generation_stream):
             for start in range(0, len(tokens), step):
                 self._still_in_time(deadline, start, len(tokens))
-                self.model(mx.array(tokens[start:start + step])[None], cache=cache)
+                chunk = slice(start, start + step)
+                extra = {} if embeddings is None else {"input_embeddings": embeddings[chunk][None]}
+                self.model(mx.array(tokens[chunk])[None], cache=cache, **extra)
                 mx.eval([c.state for c in cache])
                 mx.clear_cache()
         return copy.deepcopy(cache)
@@ -363,8 +397,67 @@ class TextRunner:
         return self.tokenizer.decode([token_id])
 
 
+def _is_refusal(exc):
+    """A chat template turning the conversation down (its raise_exception)."""
+    jinja = sys.modules.get("jinja2")
+    return jinja is not None and isinstance(exc, jinja.TemplateError)
+
+
+def _image_files(messages):
+    return [part["image_url"]["url"] for message in messages
+            if isinstance(message.get("content"), list)
+            for part in message["content"] if part.get("type") == "image_url"]
+
+
+def _fit(image, max_pixels):
+    """The image (H, W, 3), scaled down to max_pixels when it has more."""
+    height, width = image.shape[:2]
+    if not max_pixels or height * width <= max_pixels:
+        return image
+    import numpy as np
+    from PIL import Image
+    scale = math.sqrt(max_pixels / (height * width))
+    high, wide = max(1, int(height * scale)), max(1, int(width * scale))
+    if high * wide > max_pixels:  # a sliver: its short side was rounded up to 1
+        high, wide = min(high, max_pixels), min(wide, max_pixels)
+    return np.asarray(Image.fromarray(image).resize((wide, high), Image.LANCZOS))
+
+
+def _image_id(image):
+    """A negative number no token has, the same for the same pixels."""
+    digest = hashlib.sha256(repr(image.shape).encode() + image.tobytes())
+    return -1 - int(digest.hexdigest()[:15], 16)
+
+
+def _image_prompt(tokens, placeholder, images, pixel_values):
+    """An ImagePrompt from the tokens of a prompt whose images the processor
+    has written out as runs of the placeholder token, one run per image."""
+    ids, pixels = (_image_id(image) for image in images), iter(pixel_values)
+    key, spans = list(tokens), []
+    for i, token in enumerate(tokens):
+        if token != placeholder:
+            continue
+        if i == 0 or tokens[i - 1] != placeholder:
+            spans.append([i, i, next(pixels)])
+            image_id = next(ids)
+        key[i], spans[-1][1] = image_id, i + 1
+    return ImagePrompt(tokens, key, [tuple(span) for span in spans])
+
+
 class InklingRunner(TextRunner):
-    """Inkling 2 (mlx-lm's inkling2 model): its own effort setting and message format."""
+    """Inkling 2 (mlx-lm's inkling2 model): its own effort setting, message
+    format and image processor."""
+
+    content_parts = True     # its template places a message's images itself
+    max_image_pixels = None  # the engine's setting: a larger image is scaled down
+
+    def __init__(self, model, tokenizer, processor=None):
+        super().__init__(model, tokenizer)
+        self.processor = processor  # None: a checkpoint converted without its vision encoder
+
+    @property
+    def supports_images(self):
+        return self.processor is not None
 
     def template(self, messages, num_images=0, tools=None, thinking=None, effort=None):
         kwargs = {"tools": tools} if tools else {}
@@ -372,9 +465,51 @@ class InklingRunner(TextRunner):
             effort = "none"
         if effort is not None:
             kwargs["reasoning_effort"] = effort
-        return self.tokenizer.apply_chat_template(
-            messages, tokenize=True, add_generation_prompt=True, **kwargs
-        )
+        files = _image_files(messages)
+        if not files:
+            return self._render(messages, tokenize=True, **kwargs)
+        images = [self._load_image(n, file) for n, file in enumerate(files, 1)]
+        text = self._render(messages, tokenize=False, **kwargs)
+        try:
+            text, media = self.processor(text, images=images)
+        except ValueError as exc:  # a placeholder typed into the text: counts differ
+            raise PromptError(str(exc)) from None
+        return _image_prompt(
+            self.tokenizer.encode(text, add_special_tokens=False),
+            self.tokenizer.convert_tokens_to_ids(self.processor.image_token),
+            images, media["pixel_values"])
+
+    def _render(self, messages, **kwargs):
+        try:
+            return self.tokenizer.apply_chat_template(
+                messages, add_generation_prompt=True, **kwargs)
+        except Exception as exc:
+            if not _is_refusal(exc):
+                raise
+            raise PromptError(str(exc)) from None
+
+    def _load_image(self, number, file):
+        from mlx_lm.processors import load_image
+        try:
+            return _fit(load_image(self.processor, file), self.max_image_pixels)
+        except Exception as exc:  # the reader's own words would name our temporary file
+            raise PromptError(
+                f"image {number} could not be read ({type(exc).__name__})") from None
+
+    def _embeddings(self, prompt, cached):
+        """Embeddings of the tokens after the first `cached`, with the image
+        rows in place of the placeholders. Only images with tokens still to
+        process are encoded, from their first token on."""
+        pending = [image for image in getattr(prompt, "images", ()) if image[1] > cached]
+        if not pending:
+            return None
+        import mlx.core as mx
+        start = min(cached, pending[0][0])
+        rows = self.model.embed_inputs(
+            mx.array(prompt[start:]), pixel_values=[pixels for _, _, pixels in pending])
+        rows = rows[cached - start:]
+        mx.eval(rows)  # the prefill runs on another stream: compute the vision rows first
+        return rows
 
     def output_parser(self):
         from .inkling import InklingParser
@@ -419,8 +554,9 @@ def _load_runner(model_dir):
     if is_inkling(model_type):
         # mlx-vlm does not know it (and says so loudly): mlx-lm's own model, text in, text out
         from mlx_lm import load as lm_load
+        from mlx_lm.processors import load_processor
         model, tokenizer = lm_load(str(model_dir))
-        return InklingRunner(model, tokenizer)
+        return InklingRunner(model, tokenizer, load_processor(cfg))
 
     def _short(e, n=180):
         s = " ".join(str(e).split())
