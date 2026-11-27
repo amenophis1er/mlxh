@@ -32,6 +32,17 @@ def _content_to_parts(content):
     return parts
 
 
+def _tool_output(out):
+    """A tool's output as message content: a string as it is, a list with
+    images (a screenshot) as parts, anything else as JSON text."""
+    if isinstance(out, str):
+        return out
+    if isinstance(out, list) and any(
+            isinstance(part, dict) and part.get("type") == "input_image" for part in out):
+        return _content_to_parts(out)
+    return json.dumps(out)
+
+
 def _effort(options):
     if options is None:
         return None
@@ -66,9 +77,7 @@ def to_openai_body(body):
                 "function": {"name": item.get("name", ""),
                              "arguments": item.get("arguments") or "{}"}}]})
         elif kind == "function_call_output":
-            out = item.get("output", "")
-            messages.append({"role": "tool",
-                             "content": out if isinstance(out, str) else json.dumps(out)})
+            messages.append({"role": "tool", "content": _tool_output(item.get("output", ""))})
         # reasoning / other item types: skipped
 
     tools = [

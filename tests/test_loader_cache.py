@@ -576,6 +576,15 @@ def test_image_tokens_are_processed_as_embeddings(seeing):
     assert fake_stream_generate.embedded == [[5]]
 
 
+def test_a_prefill_over_several_chunks_gives_each_its_own_rows(seeing):
+    import mlx.core as mx
+    tokens = [1, IMG, IMG, IMG, 4, 5, 6]
+    cache = cache_mod.make_prompt_cache(seeing.model)
+    seeing._prefill_snapshot(cache, tokens, step=3, embeddings=mx.array(tokens)[:, None])
+    assert seeing.model.calls == [[1, IMG, IMG], [IMG, 4, 5], [6]]
+    assert seeing.model.embedded == seeing.model.calls
+
+
 def test_the_same_image_hits_and_another_of_the_same_size_misses(seeing):
     run(seeing, picture(-7))
     again = run(seeing, picture(-7, tail=(4, 6)))

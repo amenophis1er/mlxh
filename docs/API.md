@@ -77,13 +77,20 @@ supported when the model has a vision tower:
 A local file path is also accepted as the `url` (localhost server, local
 files).
 
+A tool result may carry images too: a `tool` message whose content is a
+list of parts, an Anthropic `tool_result` with `image` blocks, or a Responses
+`function_call_output` whose `output` lists `input_image` items.
+
 Inkling 2 takes an image wherever its template allows one: in user messages
 and in tool results, each at its place among the text parts. It reads images
-at their own size, about one token per 40×40 pixels, so the image counts
-toward the prompt limit; one over `max_image_pixels` (2048×2048 by default,
-about 2,700 tokens) is scaled down to fit. An image in a system or assistant
-message, an image that cannot be read, and audio parts (`input_audio`) are a
-400 for this model. Other models ignore audio parts.
+at their own size, one token per 40×40-pixel block the image covers, so the
+image counts toward the prompt limit. An image with more than
+`max_image_pixels` (2048×2048 by default, about 2,700 tokens), or one that
+would cost more tokens than a square image of that size, is scaled down
+first, and a photo whose EXIF says it was taken sideways is turned upright.
+An image in a system or assistant message, an image that cannot be read, and
+audio parts (`input_audio`) are a 400 for this model. Other models ignore
+audio parts.
 
 Tool calling is symmetric with OpenAI: send `tools` (function specs), get
 back `tool_calls` with `finish_reason: "tool_calls"`; return results as

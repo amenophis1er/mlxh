@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import importlib.metadata
 import json
 import math
@@ -428,11 +427,14 @@ class InferenceEngine(EngineLifecycle):
         """The local file of an image part; a data: URL is written to one."""
         if not self.supports_images:
             raise EngineError(400, "this model does not support images")
-        url = part.get("image_url", {}).get("url", "")
+        source = part.get("image_url")
+        url = source.get("url") if isinstance(source, dict) else source
+        if not isinstance(url, str):
+            raise EngineError(400, "image_url must be a data: URL or a local file path")
         if url.startswith("data:"):
             try:
                 payload = base64.b64decode(url.split(",", 1)[1], validate=True)
-            except (IndexError, binascii.Error):
+            except (IndexError, ValueError):  # ValueError: not base64, or not ASCII
                 raise EngineError(400, "Malformed data: image URL") from None
             if len(payload) > MAX_DECODED_IMAGE:
                 raise EngineError(413, "image is larger than the 25 MiB limit")
@@ -516,6 +518,9 @@ class InferenceEngine(EngineLifecycle):
         except PromptError as exc:
             _unlink(tmp_files)
             raise EngineError(400, str(exc)) from None
+        except BaseException:
+            _unlink(tmp_files)
+            raise
         own_parser = getattr(self.runner, "output_parser", None)
         reasoning_parser = own_parser() if own_parser else ReasoningParser(
             isinstance(prompt, str) and prompt.rstrip().endswith("<think>")

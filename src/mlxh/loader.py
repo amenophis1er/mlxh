@@ -9,6 +9,7 @@ Two families are supported behind one Runner interface:
 import copy
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -397,6 +398,9 @@ class TextRunner:
         return self.tokenizer.decode([token_id])
 
 
+_ORIENTATION = 0x0112  # the EXIF tag
+
+
 def _is_refusal(exc):
     """A chat template turning the conversation down (its raise_exception)."""
     jinja = sys.modules.get("jinja2")
@@ -409,18 +413,46 @@ def _image_files(messages):
             for part in message["content"] if part.get("type") == "image_url"]
 
 
-def _fit(image, max_pixels):
-    """The image (H, W, 3), scaled down to max_pixels when it has more."""
-    height, width = image.shape[:2]
-    if not max_pixels or height * width <= max_pixels:
-        return image
-    import numpy as np
-    from PIL import Image
-    scale = math.sqrt(max_pixels / (height * width))
-    high, wide = max(1, int(height * scale)), max(1, int(width * scale))
-    if high * wide > max_pixels:  # a sliver: its short side was rounded up to 1
-        high, wide = min(high, max_pixels), min(wide, max_pixels)
-    return np.asarray(Image.fromarray(image).resize((wide, high), Image.LANCZOS))
+def _fitted(height, width, max_pixels, block=1):
+    """(height, width) scaled down until the image has at most max_pixels
+    and takes no more blocks than a square image of max_pixels does. The
+    model pads an image to whole blocks (one token each), so a sliver of
+    few pixels can cost as much as a far larger image."""
+    if not max_pixels:
+        return height, width
+    most = math.ceil(math.sqrt(max_pixels) / block) ** 2
+
+    def fits(high, wide):
+        return (high * wide <= max_pixels
+                and math.ceil(high / block) * math.ceil(wide / block) <= most)
+
+    scale = min(1.0, math.sqrt(max_pixels / (height * width)))
+    while not fits(high := max(1, int(height * scale)), wide := max(1, int(width * scale))):
+        scale *= 0.97  # a side rounded up to 1, or to a whole block: a little smaller
+    return high, wide
+
+
+def _upright_fitted(file, max_pixels, block=1):
+    """What the model's reader should open: the file itself, or a PNG in
+    memory when the picture must first be turned upright (a camera stores
+    its rotation beside the pixels, and the reader ignores it) or scaled
+    down (see _fitted). Scaling here keeps a huge image cheap: the reader
+    decodes and composites whatever it is given at full size."""
+    from PIL import Image, ImageOps
+    with Image.open(file) as image:
+        turned = image.getexif().get(_ORIENTATION, 1) in range(2, 9)
+        if turned:
+            image = ImageOps.exif_transpose(image)
+        high, wide = _fitted(image.height, image.width, max_pixels, block)
+        if not turned and (high, wide) == (image.height, image.width):
+            return file
+        image = image.convert("RGBA" if image.has_transparency_data else "RGB")
+        if (high, wide) != (image.height, image.width):
+            image = image.resize((wide, high), Image.LANCZOS)
+        buffer = io.BytesIO()
+        image.save(buffer, "PNG", compress_level=1)
+    buffer.seek(0)
+    return buffer
 
 
 def _image_id(image):
@@ -441,6 +473,8 @@ def _image_prompt(tokens, placeholder, images, pixel_values):
             spans.append([i, i, next(pixels)])
             image_id = next(ids)
         key[i], spans[-1][1] = image_id, i + 1
+    if len(spans) != len(images):  # the rows would go to the wrong tokens, silently
+        raise RuntimeError(f"{len(images)} images, but {len(spans)} runs of image tokens")
     return ImagePrompt(tokens, key, [tuple(span) for span in spans])
 
 
@@ -449,7 +483,7 @@ class InklingRunner(TextRunner):
     format and image processor."""
 
     content_parts = True     # its template places a message's images itself
-    max_image_pixels = None  # the engine's setting: a larger image is scaled down
+    max_image_pixels = None  # the engine's setting: a costlier image is scaled down
 
     def __init__(self, model, tokenizer, processor=None):
         super().__init__(model, tokenizer)
@@ -491,7 +525,10 @@ class InklingRunner(TextRunner):
     def _load_image(self, number, file):
         from mlx_lm.processors import load_image
         try:
-            return _fit(load_image(self.processor, file), self.max_image_pixels)
+            return load_image(self.processor, _upright_fitted(
+                file, self.max_image_pixels, getattr(self.processor, "block_size", 1)))
+        except MemoryError:  # ours to answer for, not the client's image
+            raise
         except Exception as exc:  # the reader's own words would name our temporary file
             raise PromptError(
                 f"image {number} could not be read ({type(exc).__name__})") from None

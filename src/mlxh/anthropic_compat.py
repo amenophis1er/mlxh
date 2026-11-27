@@ -13,6 +13,29 @@ import uuid
 from . import reasoning
 
 
+def _image_part(block):
+    """An image block as an image_url part; None unless it carries base64 data."""
+    src = block.get("source", {})
+    if src.get("type") != "base64":
+        return None
+    media = src.get("media_type", "image/png")
+    return {"type": "image_url",
+            "image_url": {"url": f"data:{media};base64,{src.get('data', '')}"}}
+
+
+def _tool_content(result):
+    """A tool result as message content: its text, or its parts in order
+    when it carries images (a screenshot)."""
+    if not isinstance(result, list):
+        return result if isinstance(result, str) else json.dumps(result)
+    parts = [{"type": "text", "text": b.get("text", "")} if b.get("type") == "text"
+             else _image_part(b) if b.get("type") == "image" else None for b in result]
+    parts = [part for part in parts if part]
+    if any(part["type"] == "image_url" for part in parts):
+        return parts
+    return "\n".join(part["text"] for part in parts)
+
+
 def to_openai_body(body):
     """Anthropic /v1/messages request -> internal OpenAI-style request body."""
     messages = []
@@ -36,23 +59,14 @@ def to_openai_body(body):
             if kind == "text":
                 parts.append({"type": "text", "text": block.get("text", "")})
             elif kind == "image":
-                src = block.get("source", {})
-                if src.get("type") == "base64":
-                    media = src.get("media_type", "image/png")
-                    parts.append({"type": "image_url", "image_url": {
-                        "url": f"data:{media};base64,{src.get('data', '')}"}})
+                parts += [part for part in [_image_part(block)] if part]
             elif kind == "tool_use":
                 tool_calls.append({"id": block.get("id", ""), "type": "function",
                                    "function": {"name": block.get("name", ""),
                                                 "arguments": json.dumps(block.get("input", {}))}})
             elif kind == "tool_result":
-                result = block.get("content", "")
-                if isinstance(result, list):
-                    result = "\n".join(
-                        b.get("text", "") for b in result if b.get("type") == "text"
-                    )
                 messages.append({"role": "tool",
-                                 "content": result if isinstance(result, str) else json.dumps(result)})
+                                 "content": _tool_content(block.get("content", ""))})
         if parts or tool_calls:
             msg = {"role": role, "content": parts or ""}
             if tool_calls:

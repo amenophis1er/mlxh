@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from mlxh import anthropic_compat as anth
 
 
@@ -85,3 +87,30 @@ def test_mid_conversation_system_demoted_to_user():
     msgs = anth.to_openai_body(body)["messages"]
     assert [m["role"] for m in msgs] == ["system", "user", "user"]
     assert msgs[2]["content"] == "reminder"
+
+
+def test_a_tool_result_keeps_its_images_in_order():
+    shot = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUJD"}}
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+            {"type": "text", "text": "before"}, shot, {"type": "text", "text": "after"}]},
+        {"type": "tool_result", "tool_use_id": "toolu_2", "content": [shot]}]}]}
+    first, second = anth.to_openai_body(body)["messages"]
+    image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}}
+    assert first == {"role": "tool", "content": [
+        {"type": "text", "text": "before"}, image, {"type": "text", "text": "after"}]}
+    assert second == {"role": "tool", "content": [image]}
+
+
+@pytest.mark.parametrize("content,expected", [
+    ("22C", "22C"),
+    ([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], "a\nb"),
+    ([], ""),
+    ([{"type": "image", "source": {"type": "url", "url": "https://x/y.png"}},
+      {"type": "text", "text": "a"}], "a"),
+    ({"temp": 22}, '{"temp": 22}'),
+])
+def test_a_tool_result_without_image_data_is_text_as_before(content, expected):
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": content}]}]}
+    assert anth.to_openai_body(body)["messages"] == [{"role": "tool", "content": expected}]

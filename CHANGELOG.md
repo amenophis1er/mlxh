@@ -5,16 +5,27 @@
 - **Inkling 2 reads images**: `image_url` parts (chat completions), `image`
   blocks (Anthropic) and `input_image` (Responses) now reach Inkling 2's
   vision encoder, in user messages and in tool results, at their place among
-  the text. `mlxh chat` offers `/image` for it. An image costs about one
-  token per 40×40 pixels and counts toward the prompt limit; one over
-  `max_image_pixels` is scaled down to fit. The prompt cache tells two
-  images of the same size apart, and a follow-up turn only encodes images it
-  has not processed yet. For this model an audio part, an image in a system
-  or assistant message, and an image that cannot be read are a 400 saying
-  so; before, an image was a 400 and audio was ignored. A checkpoint
+  the text. `mlxh chat` offers `/image` for it. An image costs one token per
+  40×40-pixel block it covers and counts toward the prompt limit. One that
+  has more than `max_image_pixels`, or would cost more tokens than a square
+  image of that size (a long sliver), is scaled down first; a photo stored
+  sideways with its rotation in EXIF is turned upright. The prompt cache
+  tells two images of the same size apart, and a follow-up turn only encodes
+  images it has not processed yet. For this model an audio part, an image in
+  a system or assistant message, and an image that cannot be read are a 400
+  saying so; before, an image was a 400 and audio was ignored. A checkpoint
   converted without its vision encoder still answers images with a 400.
-- A request refused for its prompt (over the limit) no longer leaves its
-  decoded images behind in the temporary directory.
+- **Images in tool results on the Anthropic and Responses APIs**: an `image`
+  block inside a `tool_result`, and an `input_image` inside a
+  `function_call_output`, now reach the model, for every model that takes
+  images. Before, Anthropic dropped the image and Responses pasted its
+  base64 into the prompt as text. Chat completions already carried them.
+- A malformed image part (`image_url` missing, null or not text, base64 that
+  is not ASCII) is a 400, not a 500. `image_url` may also be given as a
+  plain string.
+- A request that fails while its prompt is built (over the limit, or any
+  other error) no longer leaves its decoded images behind in the temporary
+  directory.
 
 ## v0.2.4 — 2026-11-27
 

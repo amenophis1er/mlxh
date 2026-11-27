@@ -117,6 +117,104 @@ def test_a_prompt_over_the_limit_leaves_no_file(monkeypatch):
     assert made and not Path(made[0]).exists()
 
 
+def test_any_other_failure_building_the_prompt_leaves_no_file_either(monkeypatch):
+    def template(messages, **_kw):
+        raise RuntimeError("the processor fell over")
+
+    made = staged(monkeypatch)
+    with pytest.raises(RuntimeError, match="fell over"):
+        list(engine_for(parts_runner(template=template))._run_generation(
+            serve_app._request({"messages": SEE})))
+    assert made and not Path(made[0]).exists()
+
+
+@pytest.mark.parametrize("part", [
+    {"type": "image_url"},
+    {"type": "image_url", "image_url": None},
+    {"type": "image_url", "image_url": {}},
+    {"type": "image_url", "image_url": {"url": None}},
+    {"type": "image_url", "image_url": {"url": 7}},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,é"}},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,@@@"}},
+    {"type": "image_url", "image_url": {"url": "data:image/png"}},
+    {"type": "image_url", "image_url": {"url": "/no/such/file.png"}},
+    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+])
+def test_a_malformed_image_part_is_the_clients_mistake(part):
+    for runner in (parts_runner(), NS(supports_images=True)):
+        with pytest.raises(EngineError) as err:
+            engine_for(runner)._extract_messages([{"role": "user", "content": [part]}])
+        assert err.value.status_code == 400
+
+
+def test_an_image_url_may_be_given_as_a_plain_string():
+    body = [{"role": "user", "content": [{"type": "image_url", "image_url": PNG}]}]
+    _, images, _ = engine_for(parts_runner())._extract_messages(body)
+    try:
+        assert Path(images[0]).read_bytes() == b"not really a png"
+    finally:
+        Path(images[0]).unlink()
+
+
+def test_an_image_over_the_size_limit_is_a_413(monkeypatch):
+    from mlxh import engine as engine_mod
+    monkeypatch.setattr(engine_mod, "MAX_DECODED_IMAGE", 15)
+    with pytest.raises(EngineError, match="25 MiB") as err:
+        engine_for(parts_runner())._extract_messages(SEE)
+    assert err.value.status_code == 413
+    monkeypatch.setattr(engine_mod, "MAX_DECODED_IMAGE", 16)
+    _, images, _ = engine_for(parts_runner())._extract_messages(SEE)
+    Path(images[0]).unlink()
+
+
+TWO = [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": PNG}},
+    {"type": "text", "text": "and"},
+    {"type": "image_url", "image_url": {
+        "url": "data:image/png;base64," + base64.b64encode(b"a second one").decode()}}]}]
+
+
+def test_each_image_part_names_its_own_file():
+    messages, images, tmp_files = engine_for(parts_runner())._extract_messages(TWO)
+    try:
+        named = [part["image_url"]["url"] for part in messages[0]["content"]
+                 if part["type"] == "image_url"]
+        assert named == images and len(set(images)) == 2
+        assert [Path(f).read_bytes() for f in named] == [b"not really a png", b"a second one"]
+    finally:
+        for file in tmp_files:
+            Path(file).unlink()
+
+
+def test_a_request_that_fails_at_its_second_image_leaves_no_first(monkeypatch):
+    made = staged(monkeypatch)
+    broken = [{"role": "user", "content": [
+        TWO[0]["content"][0], {"type": "image_url", "image_url": {"url": "data:,@@"}}]}]
+    with pytest.raises(EngineError, match="Malformed"):
+        engine_for(parts_runner())._extract_messages(broken)
+    assert len(made) == 1 and not Path(made[0]).exists()
+
+
+def test_a_finished_generation_leaves_no_file(monkeypatch):
+    made = staged(monkeypatch)
+    seen = {}
+
+    def template(messages, num_images=0, **_kw):
+        seen["num_images"] = num_images
+        return [1, 2, 3]
+
+    def stream(prompt, images=None, **_kw):
+        seen["existed"] = [Path(file).exists() for file in images]
+        yield NS(text="hi", token=7, prompt_tokens=3, generation_tokens=1,
+                 generation_tps=1.0, finish_reason="stop")
+
+    runner = NS(supports_images=True, template=template, stream=stream)
+    out = list(engine_for(runner)._run_generation(serve_app._request({"messages": TWO})))
+    assert out[0].text == "hi"
+    assert seen == {"num_images": 2, "existed": [True, True]}  # there while the model reads them
+    assert len(made) == 2 and not any(Path(file).exists() for file in made)
+
+
 def test_the_image_tokens_count_toward_the_prompt_limit():
     seen = {}
 
@@ -226,6 +324,7 @@ def images(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "mlx_lm", NS())
     monkeypatch.setitem(sys.modules, "mlx_lm.processors", NS(load_image=load_image))
+    monkeypatch.setattr(loader, "_upright_fitted", lambda file, ceiling, block: file)
     return files
 
 
@@ -274,12 +373,86 @@ def test_only_inkling_asks_for_the_parts():
 
 def test_an_image_is_fitted_to_the_ceiling_the_engine_set(images, monkeypatch):
     seen = []
-    monkeypatch.setattr(loader, "_fit", lambda image, ceiling: seen.append(ceiling) or image)
+    monkeypatch.setattr(loader, "_upright_fitted",
+                        lambda file, ceiling, block: seen.append((file, ceiling)) or file)
     seeing = runner()
     seeing.template(message(("red.png",), "a"))
     seeing.max_image_pixels = 65536
     seeing.template(message(("red.png",), "a"))
-    assert seen == [None, 65536]
+    assert seen == [("red.png", None), ("red.png", 65536)]
+
+
+def test_the_reader_opens_what_the_fit_hands_it(images, monkeypatch):
+    monkeypatch.setattr(loader, "_upright_fitted", lambda file, ceiling, block: "blue.png")
+    prompt = runner().template(message(("red.png",), "a"))
+    assert prompt.images[0][2] == "pixels 2"
+
+
+def test_an_image_in_a_tool_result_is_read_too(images):
+    prompt = runner().template([
+        *message("look"),
+        {"role": "tool", "tool_call_id": "c1", "content": [
+            {"type": "image_url", "image_url": {"url": "red.png"}}]}])
+    assert [pixels for _, _, pixels in prompt.images] == ["pixels 1"]
+
+
+def test_the_block_size_reaches_the_fit(images, monkeypatch):
+    seen = []
+    monkeypatch.setattr(loader, "_upright_fitted",
+                        lambda file, ceiling, block: seen.append(block) or file)
+    plain, blocky = runner(), runner()
+    blocky.processor.block_size = 40
+    plain.template(message(("red.png",), "a"))
+    blocky.template(message(("red.png",), "a"))
+    assert seen == [1, 40]
+
+
+def test_running_out_of_memory_is_not_the_clients_image(images, monkeypatch):
+    def fit(file, ceiling, block):
+        raise failure
+
+    monkeypatch.setattr(loader, "_upright_fitted", fit)
+    failure = MemoryError()
+    with pytest.raises(MemoryError):
+        runner().template(message(("red.png",), "a"))
+    failure = RuntimeError("decompression bomb")  # anything else about the image is
+    with pytest.raises(PromptError, match=r"image 1 could not be read \(RuntimeError\)"):
+        runner().template(message(("red.png",), "a"))
+
+
+def test_a_processor_fault_is_not_dressed_up_as_a_bad_prompt(images):
+    seeing = runner()
+    seeing.processor = lambda text, images: 1 / 0
+    seeing.processor.image_token = Tok.PLACEHOLDER
+    with pytest.raises(ZeroDivisionError):
+        seeing.template(message(("red.png",), "a"))
+
+
+def test_each_image_in_a_prompt_gets_its_own_id_in_order(images):
+    def ids(*files):
+        key = runner().template(message((files[0],), "y", (files[1],), "z")).cache_key
+        return [k for i, k in enumerate(key) if k < 0 and key[i - 1] != k]
+
+    red, blue = ids("red.png", "blue.png")
+    assert red != blue
+    assert ids("blue.png", "red.png") == [blue, red]
+    assert ids("red.png", "red.png") == [red, red]
+    assert ids("red.png", "wide.png")[0] == red
+
+
+def test_images_a_template_runs_together_are_a_fault_not_a_wrong_answer(images):
+    with pytest.raises(RuntimeError, match="2 images, but 1 runs"):
+        runner().template(message(("red.png",), ("blue.png",), "z"))
+
+
+def test_a_template_refusal_with_images_is_a_prompt_error_too(images, monkeypatch):
+    class TemplateError(Exception):
+        pass
+
+    monkeypatch.setitem(sys.modules, "jinja2", NS(TemplateError=TemplateError))
+    tok = Tok(TemplateError("Image content is only supported for user and tool messages"))
+    with pytest.raises(PromptError, match="only supported for user and tool"):
+        runner(tok).template(message(("red.png",), "a"))
 
 
 def test_an_image_that_cannot_be_read_names_which(images):
@@ -326,7 +499,7 @@ def embedder(monkeypatch):
         calls.append((list(tokens), pixel_values))
         return Rows(f"row {token}" for token in tokens)
 
-    core = NS(array=lambda values: values, eval=lambda *_a: None)
+    core = NS(array=lambda values: values, eval=lambda rows: calls.append(("eval", len(rows))))
     monkeypatch.setitem(sys.modules, "mlx", NS(core=core))
     monkeypatch.setitem(sys.modules, "mlx.core", core)
     model = InklingRunner(NS(embed_inputs=embed_inputs), None, Processor())
@@ -346,7 +519,8 @@ def embedder(monkeypatch):
 def test_only_images_with_tokens_left_are_encoded(embedder, cached, tokens, pixels, rows):
     model, prompt, calls = embedder
     result = model._embeddings(prompt, cached)
-    assert calls == [(tokens, pixels)]
+    # evaluated before they are handed on: the prefill runs on another stream
+    assert calls == [(tokens, pixels), ("eval", rows)]
     assert len(result) == rows == len(prompt) - cached
     assert result[-1] == "row 7"
 

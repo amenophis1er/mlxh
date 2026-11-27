@@ -73,3 +73,23 @@ def test_instructions_plus_developer_single_leading_system():
         {"type": "message", "role": "developer", "content": "rules"}]}
     msgs = oresp.to_openai_body(body)["messages"]
     assert [m["role"] for m in msgs] == ["system", "user"]
+
+
+def test_a_tool_output_keeps_its_images():
+    body = {"input": [{"type": "function_call_output", "call_id": "call_1", "output": [
+        {"type": "input_text", "text": "screenshot"},
+        {"type": "input_image", "image_url": "data:image/png;base64,QQ=="}]}]}
+    assert oresp.to_openai_body(body)["messages"] == [{"role": "tool", "content": [
+        {"type": "text", "text": "screenshot"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}]}]
+
+
+def test_a_tool_output_without_images_is_text_as_before():
+    for output, expected in [
+        ("22C", "22C"),
+        ({"temp": 22}, '{"temp": 22}'),
+        ([{"type": "input_text", "text": "a"}], '[{"type": "input_text", "text": "a"}]'),
+        (["input_image"], '["input_image"]'),
+    ]:
+        body = {"input": [{"type": "function_call_output", "call_id": "c", "output": output}]}
+        assert oresp.to_openai_body(body)["messages"] == [{"role": "tool", "content": expected}]
