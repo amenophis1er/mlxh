@@ -77,7 +77,10 @@ def to_openai_body(body):
                 "function": {"name": item.get("name", ""),
                              "arguments": item.get("arguments") or "{}"}}]})
         elif kind == "function_call_output":
-            messages.append({"role": "tool", "content": _tool_output(item.get("output", ""))})
+            call_id = item.get("call_id")
+            messages.append({"role": "tool",
+                             **({"tool_call_id": call_id} if isinstance(call_id, str) and call_id else {}),
+                             "content": _tool_output(item.get("output", ""))})
         # reasoning / other item types: skipped
 
     tools = [

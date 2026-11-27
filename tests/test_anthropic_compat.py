@@ -51,7 +51,7 @@ def test_tool_use_and_result_round_trip():
     assert oai["tools"][0]["function"]["name"] == "get_weather"
     assistant = oai["messages"][1]
     assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {"city": "Paris"}
-    assert oai["messages"][2] == {"role": "tool", "content": "22C"}
+    assert oai["messages"][2] == {"role": "tool", "tool_call_id": "toolu_1", "content": "22C"}
 
 
 def test_message_response_with_tool_call():
@@ -97,9 +97,9 @@ def test_a_tool_result_keeps_its_images_in_order():
         {"type": "tool_result", "tool_use_id": "toolu_2", "content": [shot]}]}]}
     first, second = anth.to_openai_body(body)["messages"]
     image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}}
-    assert first == {"role": "tool", "content": [
+    assert first == {"role": "tool", "tool_call_id": "toolu_1", "content": [
         {"type": "text", "text": "before"}, image, {"type": "text", "text": "after"}]}
-    assert second == {"role": "tool", "content": [image]}
+    assert second == {"role": "tool", "tool_call_id": "toolu_2", "content": [image]}
 
 
 @pytest.mark.parametrize("content,expected", [
@@ -113,4 +113,16 @@ def test_a_tool_result_keeps_its_images_in_order():
 def test_a_tool_result_without_image_data_is_text_as_before(content, expected):
     body = {"messages": [{"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "toolu_1", "content": content}]}]}
-    assert anth.to_openai_body(body)["messages"] == [{"role": "tool", "content": expected}]
+    assert anth.to_openai_body(body)["messages"] == [
+        {"role": "tool", "tool_call_id": "toolu_1", "content": expected}]
+
+
+@pytest.mark.parametrize("block", [
+    {"type": "tool_result", "content": "22C"},
+    {"type": "tool_result", "tool_use_id": "", "content": "22C"},
+    {"type": "tool_result", "tool_use_id": None, "content": "22C"},
+    {"type": "tool_result", "tool_use_id": 7, "content": "22C"},
+])
+def test_a_tool_result_that_names_no_call_is_sent_without_one(block):
+    body = {"messages": [{"role": "user", "content": [block]}]}
+    assert anth.to_openai_body(body)["messages"] == [{"role": "tool", "content": "22C"}]

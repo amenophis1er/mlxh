@@ -20,6 +20,11 @@
   `function_call_output`, now reach the model, for every model that takes
   images. Before, Anthropic dropped the image and Responses pasted its
   base64 into the prompt as text. Chat completions already carried them.
+- **Tool results on the Anthropic and Responses APIs name their call**: the
+  `tool_use_id` / `call_id` of a result is now passed on to the model's
+  template, as chat completions already did. Gemma 4 cannot write a tool
+  result without it, so sending one back on either API was a 500 since
+  v0.2.3 gave it tool calls; Inkling 2 now sees which call a result answers.
 - A malformed image part (`image_url` missing, null or not text, base64 that
   is not ASCII) is a 400, not a 500. `image_url` may also be given as a
   plain string.

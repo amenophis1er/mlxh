@@ -23,6 +23,12 @@ def _image_part(block):
             "image_url": {"url": f"data:{media};base64,{src.get('data', '')}"}}
 
 
+def _answers(call_id):
+    """Which call a tool result answers: templates such as Gemma 4's cannot
+    write the result without it."""
+    return {"tool_call_id": call_id} if isinstance(call_id, str) and call_id else {}
+
+
 def _tool_content(result):
     """A tool result as message content: its text, or its parts in order
     when it carries images (a screenshot)."""
@@ -65,7 +71,7 @@ def to_openai_body(body):
                                    "function": {"name": block.get("name", ""),
                                                 "arguments": json.dumps(block.get("input", {}))}})
             elif kind == "tool_result":
-                messages.append({"role": "tool",
+                messages.append({"role": "tool", **_answers(block.get("tool_use_id")),
                                  "content": _tool_content(block.get("content", ""))})
         if parts or tool_calls:
             msg = {"role": role, "content": parts or ""}

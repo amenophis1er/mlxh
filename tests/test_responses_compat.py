@@ -39,7 +39,7 @@ def test_function_call_round_trip():
     oai = oresp.to_openai_body(body)
     assert oai["tools"][0]["function"]["name"] == "get_weather"
     assert oai["messages"][1]["tool_calls"][0]["function"]["arguments"] == '{"city": "Paris"}'
-    assert oai["messages"][2] == {"role": "tool", "content": "22C"}
+    assert oai["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": "22C"}
 
 
 def test_output_items_and_response_object():
@@ -79,7 +79,7 @@ def test_a_tool_output_keeps_its_images():
     body = {"input": [{"type": "function_call_output", "call_id": "call_1", "output": [
         {"type": "input_text", "text": "screenshot"},
         {"type": "input_image", "image_url": "data:image/png;base64,QQ=="}]}]}
-    assert oresp.to_openai_body(body)["messages"] == [{"role": "tool", "content": [
+    assert oresp.to_openai_body(body)["messages"] == [{"role": "tool", "tool_call_id": "call_1", "content": [
         {"type": "text", "text": "screenshot"},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}]}]
 
@@ -92,4 +92,13 @@ def test_a_tool_output_without_images_is_text_as_before():
         (["input_image"], '["input_image"]'),
     ]:
         body = {"input": [{"type": "function_call_output", "call_id": "c", "output": output}]}
-        assert oresp.to_openai_body(body)["messages"] == [{"role": "tool", "content": expected}]
+        assert oresp.to_openai_body(body)["messages"] == [
+            {"role": "tool", "tool_call_id": "c", "content": expected}]
+
+
+def test_a_tool_output_that_names_no_call_is_sent_without_one():
+    for item in ({"type": "function_call_output", "output": "22C"},
+                 {"type": "function_call_output", "call_id": "", "output": "22C"},
+                 {"type": "function_call_output", "call_id": None, "output": "22C"}):
+        assert oresp.to_openai_body({"input": [item]})["messages"] == [
+            {"role": "tool", "content": "22C"}]
