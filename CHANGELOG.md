@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.7 — 2026-11-28
+
 - **One memory budget for all loaded models**: each model worker used to
   plan on 80% of RAM for itself, so two loaded models planned on more than
   the machine has, and MLX memory cannot be swapped: the machine froze.
