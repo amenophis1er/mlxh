@@ -91,10 +91,9 @@ def _held(handle) -> int:
     return (mlx.get("active_memory_bytes") or 0) + (mlx.get("cache_memory_bytes") or 0)
 
 
-def _ceiling(handle):
-    """The most a worker plans to use; its last peak when it states no plan."""
-    stated = (handle.info.get("memory") or {}).get("ceiling_bytes")
-    return stated or (handle.info.get("mlx") or {}).get("last_peak_memory_bytes")
+def _ceiling(model, handle):
+    """The most a worker plans to use: what it states, else all it was granted."""
+    return (handle.info.get("memory") or {}).get("ceiling_bytes") or GRANTS.get(model)
 
 
 def _resident(neighbour) -> memory_budget.Resident:
@@ -102,39 +101,42 @@ def _resident(neighbour) -> memory_budget.Resident:
         grant = GRANTS.get(neighbour.model, 0)
         return memory_budget.Resident(neighbour.model, grant, grant, True)
     held = _held(neighbour.handle)
-    return memory_budget.Resident(neighbour.model, held, _ceiling(neighbour.handle),
-                                  neighbour.busy, neighbour.idle_since)
+    return memory_budget.Resident(
+        neighbour.model, held, _ceiling(neighbour.model, neighbour.handle),
+        neighbour.busy, neighbour.idle_since)
 
 
-def _make_room(model, handle, neighbours) -> list[str]:
-    """Idle models to unload before `model` runs; NoRoom when busy ones leave too little."""
+def _make_room(model, neighbours) -> list[str]:
+    """Idle models to unload before `model` loads; NoRoom when busy ones leave too little."""
     budget = _budget()
     if budget is None or model not in MODELS:
         GRANTS.pop(model, None)
         return []
+    if not neighbours:  # alone: nothing to weigh, and never refused
+        GRANTS[model] = budget
+        return []
     others = [_resident(neighbour) for neighbour in neighbours]
-    loaded = handle is not None
-    # A model that has to load is given the whole budget unless it is known to need less.
-    want = (_ceiling(handle) or 0) if loaded else min(PLANS.get(model, budget), budget)
+    # Given the whole budget unless it is known to need less.
+    want = min(PLANS.get(model, budget), budget)
     room = memory_budget.make_room(want, others, budget)
-    if room.left < want and not loaded:
-        want = memory_budget.load_bytes(MODELS[model])  # beside busy models: what it must have
-    if room.left < want and room.kept:
-        raise NoRoom(memory_budget.refusal(model, want, room, budget, loaded))
-    if not loaded:
-        GRANTS[model] = room.left if room.kept else budget
+    if room.left < want:  # only busy models are left: settle for what it must have
+        want = memory_budget.load_bytes(MODELS[model])
+        if room.left < want:
+            raise NoRoom(memory_budget.refusal(model, want, room, budget))
+    GRANTS[model] = room.left
     for name in room.unload:
-        log.info("unloading idle model %s to make room for %s", name, model)
+        log.warning("unloading idle model %s to make room for %s", name, model)
     return room.unload
 
 
 def _remember_plan(model: str, info: dict):
+    """What a model plans to use when it is given room: less than its limit, or all of it."""
     memory = info.get("memory") or {}
     ceiling, limit = memory.get("ceiling_bytes"), memory.get("limit_bytes")
     if ceiling and limit and ceiling < limit:
         PLANS[model] = ceiling
-    else:
-        PLANS.pop(model, None)
+    elif not limit or limit >= (_budget() or 0):
+        PLANS.pop(model, None)  # squeezed beside others, it says nothing new
 
 
 def _serve_argv(model: str, port: int) -> list[str]:
@@ -166,7 +168,8 @@ def _start_worker(model: str) -> WorkerHandle:
     if model not in MODELS:
         raise KeyError(model)
     port = _free_port()
-    resident = WORKERS.snapshot() if WORKERS is not None else []
+    # Without a budget nothing keeps two models from planning on the same memory.
+    resident = WORKERS.snapshot() if WORKERS is not None and _budget() is None else []
     if resident:
         measured_peaks = [row["peak_memory_bytes"] for row in resident
                           if isinstance(row.get("peak_memory_bytes"), int)]

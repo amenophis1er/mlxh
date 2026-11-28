@@ -43,8 +43,9 @@ Server-side limits (see README "Server controls"):
 - MLX memory is capped (default 80% of RAM); allocations beyond it fail the
   request with **500**, not the machine.
 - That cap is one budget for all the models a manager has loaded. Idle models
-  are unloaded to make room; a request for a model that does not fit beside
-  one that is working fails with **503** and says who holds the memory.
+  are unloaded to make room for one that has to load; if the busy ones still
+  leave too little, the request fails with **503** and says who holds the
+  memory. A request for a model that is already loaded is never refused.
 
 A model's reasoning (`<think>…</think>`, or Inkling's thinking messages) never
 appears in the answer text. Each dialect returns it separately: chat

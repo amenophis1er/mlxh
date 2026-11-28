@@ -134,14 +134,16 @@ the machine down. Each model's prompt limit is worked out when it loads,
 from its context length and from what one token costs in its cache against
 the memory left under `memory_limit_gb`; `mlxh status` shows it.
 
-`memory_limit_gb` is one budget for every model the manager has loaded. A
-model that has to load is given what the others leave, and plans its prompt
-limit on that. Idle models are unloaded to make room, the longest idle
-first. A model that is working keeps all it may grow to: a request for
-another model that does not fit beside it gets a 503 naming who holds the
-memory, instead of both running the machine out of RAM. A model whose
-context ends before its memory does (most small ones) only reserves what it
-can use, so small models still run side by side. The budget covers this
+`memory_limit_gb` is one budget for every model the manager has loaded: what
+the loaded models plan to use never adds up to more than it, so a loaded
+model can always run. A model that has to load is given what the others'
+plans leave, and works out its prompt limit from that. Idle models are
+unloaded to make room, the longest idle first. If the models that are busy
+still leave too little, the request gets a 503 naming who holds the memory,
+instead of both running the machine out of RAM. A large model plans on the
+whole budget, so loading another one unloads it. A model whose context ends
+before its memory does plans on less, and once the manager has loaded it
+and seen that, it stays loaded beside others. The budget covers this
 manager's models only: a second mlxh server, or another app using the GPU,
 is not counted. A long
 prompt also takes time (Inkling 2 Mini: 37 s for 32k tokens, over 6 minutes

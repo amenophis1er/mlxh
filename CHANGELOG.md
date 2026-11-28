@@ -6,13 +6,16 @@
   plan on 80% of RAM for itself, so two loaded models planned on more than
   the machine has, and MLX memory cannot be swapped: the machine froze.
   `memory_limit_gb` is now the budget for every model the manager has
-  loaded. A model that has to load gets what the others leave and plans its
-  prompt limit on that; idle models are unloaded to make room, the longest
-  idle first; a request that does not fit beside a model that is working
-  gets a 503 naming who holds the memory. A model whose context ends before
-  its memory does reserves only what it can use, so small models still run
-  side by side. A model alone is never refused. `-1` turns the budget off.
-  Not covered: a second mlxh server or another app using the GPU.
+  loaded, and what they plan to use never adds up to more than it. A model
+  that has to load gets what the others' plans leave and works out its
+  prompt limit from that; idle models are unloaded to make room, the
+  longest idle first; if the busy ones still leave too little, the request
+  gets a 503 naming who holds the memory. A loaded model always runs. A
+  large model plans on the whole budget, so loading another unloads it; a
+  model whose context ends before its memory does plans on less and, once
+  the manager has seen that, stays loaded beside others. A model alone gets
+  the limit it always had. `-1` turns the budget off. Not covered: a second
+  mlxh server or another app using the GPU.
 
 ## v0.2.6 — 2026-11-28
 

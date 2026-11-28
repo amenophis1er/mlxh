@@ -410,10 +410,12 @@ class InferenceEngine(EngineLifecycle):
         cap = prompt_cap.resolve(
             0, prompt_cap.context_length(self.model_path),
             prompt_cap.memory_tokens(limit, active, cost))
-        if cap.source == "context" and cap.memory_tokens:
-            # its context ends before its memory does: it will never fill the limit
+        answer = self.settings["max_tokens_cap"]
+        if cap.source == "context" and cap.memory_tokens and answer > 0:
+            # its context ends before its memory does: the longest prompt and
+            # the longest answer together never fill the limit
             self.memory_ceiling_bytes = min(
-                limit, prompt_cap.memory_bytes(cap.tokens, active, cost))
+                limit, prompt_cap.memory_bytes(cap.tokens + answer, active, cost))
         return cap
 
     def _enable_prompt_cache(self):

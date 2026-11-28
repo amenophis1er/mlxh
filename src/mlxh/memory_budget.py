@@ -2,10 +2,12 @@
 
 Each worker plans its memory alone, so two of them can plan for more than
 the machine has. MLX memory cannot be swapped out: the machine then locks up
-instead of slowing down. The manager therefore keeps one budget. A model
-that has to load gets what the others leave; idle models are unloaded to
-make room; a model that still does not fit beside the busy ones is refused.
-Pure functions — no MLX, no FastAPI.
+instead of slowing down. The manager therefore keeps one budget, and one
+rule: what the loaded models plan to use never adds up to more than it. A
+model that has to load gets what the others' plans leave; idle models are
+unloaded to make room; one that still does not fit beside the busy ones is
+refused. A loaded model can then always run. Pure functions — no MLX, no
+FastAPI.
 """
 
 from __future__ import annotations
@@ -24,13 +26,13 @@ class Resident:
     model: str
     held: int                   # bytes it has now
     ceiling: int | None = None  # the most it plans to use; None: it does not say
-    busy: bool = False
+    busy: bool = False          # a busy model cannot be unloaded
     idle_since: float = 0.0
 
     @property
     def claim(self):
-        """What must stay free for it: while it works, all it may grow to."""
-        return max(self.held, self.ceiling or 0) if self.busy else self.held
+        """What must stay free for it: its plan, or more if it already holds more."""
+        return max(self.held, self.ceiling or 0)
 
 
 @dataclass
@@ -74,13 +76,11 @@ def _gb(count):
     return f"{max(count, 0) / 1e9:.1f} GB"
 
 
-def refusal(model, want, room, budget, loaded):
-    """Why `model` cannot run now, naming who holds the memory."""
+def refusal(model, want, room, budget):
+    """Why `model` cannot load now, naming who holds the memory."""
     holders = ", ".join(
         f"{o.model} is busy and may use {_gb(o.claim)}" for o in room.kept)
-    need = (f"it may need up to {_gb(want)}" if loaded
-            else f"loading it needs about {_gb(want)}")
-    return (f"not enough memory for '{model}' right now: {need}, and "
-            f"{_gb(room.left)} of the {_gb(budget)} limit for all models is left "
-            f"({holders}). Try again when they are idle, or set the limit with "
-            "`mlxh config memory_limit_gb N`.")
+    return (f"not enough memory to load '{model}' right now: it needs about "
+            f"{_gb(want)}, and {_gb(room.left)} of the {_gb(budget)} limit for all "
+            f"models is left ({holders}). Try again when they are idle, or set the "
+            "limit with `mlxh config memory_limit_gb N`.")
