@@ -22,6 +22,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from . import memory_budget
 from .model_workers import ModelWorkers
 
 log = logging.getLogger("mlxh.manager")
@@ -34,6 +35,12 @@ ACTIVE_REQUESTS_LOCK = threading.Lock()
 MODELS_LOCK = threading.RLock()
 # Callers of /mlxh/info give up after about 2 s, so worker probes must be faster.
 INFO_PROBE_TIMEOUT_S = 1.0
+GRANTS: dict[str, int] = {}  # the memory limit each model was last loaded with
+PLANS: dict[str, int] = {}   # models seen to need less than the limit they got
+
+
+class NoRoom(RuntimeError):
+    """The memory budget has no room for this request while others are busy."""
 
 
 @dataclass
@@ -66,6 +73,70 @@ def _refresh_models():
         MODELS = found
 
 
+def _budget():
+    from .cli import total_ram_bytes
+    return memory_budget.budget_bytes(float(CFG.get("memory_limit_gb") or 0), total_ram_bytes())
+
+
+def _held(handle) -> int:
+    """Bytes a worker has now, or had when it last answered."""
+    try:
+        with httpx.Client(timeout=INFO_PROBE_TIMEOUT_S) as client:
+            response = client.get(f"{handle.url}/mlxh/info")
+            response.raise_for_status()
+            handle.info = response.json()
+    except (httpx.HTTPError, ValueError):
+        pass
+    mlx = handle.info.get("mlx") or {}
+    return (mlx.get("active_memory_bytes") or 0) + (mlx.get("cache_memory_bytes") or 0)
+
+
+def _ceiling(handle):
+    """The most a worker plans to use; its last peak when it states no plan."""
+    stated = (handle.info.get("memory") or {}).get("ceiling_bytes")
+    return stated or (handle.info.get("mlx") or {}).get("last_peak_memory_bytes")
+
+
+def _resident(neighbour) -> memory_budget.Resident:
+    if neighbour.handle is None:  # still loading: it may take all it was granted
+        grant = GRANTS.get(neighbour.model, 0)
+        return memory_budget.Resident(neighbour.model, grant, grant, True)
+    held = _held(neighbour.handle)
+    return memory_budget.Resident(neighbour.model, held, _ceiling(neighbour.handle),
+                                  neighbour.busy, neighbour.idle_since)
+
+
+def _make_room(model, handle, neighbours) -> list[str]:
+    """Idle models to unload before `model` runs; NoRoom when busy ones leave too little."""
+    budget = _budget()
+    if budget is None or model not in MODELS:
+        GRANTS.pop(model, None)
+        return []
+    others = [_resident(neighbour) for neighbour in neighbours]
+    loaded = handle is not None
+    # A model that has to load is given the whole budget unless it is known to need less.
+    want = (_ceiling(handle) or 0) if loaded else min(PLANS.get(model, budget), budget)
+    room = memory_budget.make_room(want, others, budget)
+    if room.left < want and not loaded:
+        want = memory_budget.load_bytes(MODELS[model])  # beside busy models: what it must have
+    if room.left < want and room.kept:
+        raise NoRoom(memory_budget.refusal(model, want, room, budget, loaded))
+    if not loaded:
+        GRANTS[model] = room.left if room.kept else budget
+    for name in room.unload:
+        log.info("unloading idle model %s to make room for %s", name, model)
+    return room.unload
+
+
+def _remember_plan(model: str, info: dict):
+    memory = info.get("memory") or {}
+    ceiling, limit = memory.get("ceiling_bytes"), memory.get("limit_bytes")
+    if ceiling and limit and ceiling < limit:
+        PLANS[model] = ceiling
+    else:
+        PLANS.pop(model, None)
+
+
 def _serve_argv(model: str, port: int) -> list[str]:
     from .cli import serve_argv
     from .image_models import model_kind
@@ -78,7 +149,10 @@ def _serve_argv(model: str, port: int) -> list[str]:
     # Preserve the exact same settings as a fixed-model server, only bind the
     # private worker to loopback and an ephemeral port.
     try:
-        return serve_argv(CFG, model, path, {"host": "127.0.0.1", "port": port})
+        overrides = {"host": "127.0.0.1", "port": port}
+        if model in GRANTS:
+            overrides["memory_limit_gb"] = GRANTS[model] / 1e9
+        return serve_argv(CFG, model, path, overrides)
     except SystemExit as exc:
         if kind == "image":
             raise RuntimeError("image runtime is unavailable; run `mlxh images install`") from None
@@ -136,6 +210,7 @@ def _start_worker(model: str) -> WorkerHandle:
                 payload = response.json()
                 if (payload.get("runtime") or {}).get("ready") is True:
                     handle.info = payload
+                    _remember_plan(model, payload)
                     return handle
                 last_error = "worker model is still loading"
             else:
@@ -219,6 +294,7 @@ async def lifespan(_app):
     WORKERS = ModelWorkers(
         _start_worker, _stop_worker,
         idle_timeout_s=float(CFG.get("worker_idle_timeout_s", 300)),
+        make_room=_make_room,
     )
     HTTP = httpx.AsyncClient(timeout=None, follow_redirects=False)
     try:
@@ -389,6 +465,9 @@ async def proxy(request: Request, path: str):
         worker = await _enter_lease(lease)
     except KeyError:
         raise HTTPException(404, f"no installed model named '{model}'") from None
+    except NoRoom as exc:
+        log.warning("%s", exc)
+        raise HTTPException(503, str(exc)) from None
     except Exception as exc:
         log.exception("failed to start worker for model %s", model)
         raise HTTPException(503, f"could not load model '{model}': {exc}") from None

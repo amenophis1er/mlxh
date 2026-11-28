@@ -30,7 +30,7 @@ Config keys (mlxh config <key> <value>):
   models_dir          where models live (default $MLXH_HOME/models)
   max_queued          pending generations beyond the active one before 503 (4)
   max_tokens_cap      server-side ceiling on max_tokens, 0 = unlimited (16384)
-  memory_limit_gb     MLX memory limit, 0 = auto (80% RAM), -1 = off
+  memory_limit_gb     memory for all loaded models, 0 = auto (80% RAM), -1 = off
   cache_limit_gb      MLX buffer-cache limit, 0 = off
   gen_timeout_s       hard stop for one generation, 0 = off (600)
   max_prompt_tokens   reject prompts bigger than this; 0 = each model's own limit

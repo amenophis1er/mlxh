@@ -26,6 +26,15 @@ class _Worker:
     expires_at: float | None = None
 
 
+@dataclass
+class Neighbour:
+    """Another model, as `make_room` sees it. `handle` is None while it loads."""
+    model: str
+    handle: Any
+    busy: bool
+    idle_since: float
+
+
 class ModelWorkers:
     """Own independent worker processes, with optional idle expiry.
 
@@ -33,6 +42,10 @@ class ModelWorkers:
     serve concurrently. Leases cover the complete proxied request (including
     response streaming); an idle timer starts only after the final lease ends.
     No implicit worker-count limit is applied.
+
+    ``make_room(model, handle, neighbours)`` is asked before every lease
+    (``handle`` is None when the model has to load). It returns the idle
+    models to stop first, or raises to refuse the request.
     """
 
     def __init__(
@@ -42,6 +55,7 @@ class ModelWorkers:
         *,
         idle_timeout_s: float = 300,
         reap_interval_s: float = 1,
+        make_room: Callable[[str, Any, list[Neighbour]], list[str]] | None = None,
     ):
         if idle_timeout_s < 0:
             raise ValueError("idle_timeout_s must be non-negative")
@@ -50,7 +64,11 @@ class ModelWorkers:
         self._start_worker = start_worker
         self._stop_worker = stop_worker
         self.idle_timeout_s = idle_timeout_s
+        self._make_room = make_room
         self._workers: dict[str, _Worker] = {}
+        self._starting: set[str] = set()
+        # One request at a time decides what runs beside what.
+        self._admission = threading.Lock()
         self._guard = threading.RLock()
         self._condition = threading.Condition(self._guard)
         self._model_locks: dict[str, threading.Lock] = {}
@@ -83,20 +101,20 @@ class ModelWorkers:
                     # hold their old record and will unwind independently.
                     del self._workers[model]
                     worker = None
-            if worker is None:
-                handle = self._start_worker(model)
-                worker = _Worker(model, handle, time.monotonic())
+            with self._admission:
+                self._admit(model, worker)
                 with self._guard:
                     if self._closed:
-                        self._stop_worker(handle)
                         raise RuntimeError("model worker manager is shutting down")
-                    # A per-model lock makes this the unique live instance.
-                    self._workers[model] = worker
-            with self._guard:
-                if self._closed:
-                    raise RuntimeError("model worker manager is shutting down")
-                worker.active_requests += 1
-                worker.expires_at = None
+                    # Counted before the next request decides: it must see
+                    # this model as in use, whether loaded or still loading.
+                    if worker is None:
+                        self._starting.add(model)
+                    else:
+                        worker.active_requests += 1
+                        worker.expires_at = None
+            if worker is None:
+                worker = self._start(model)
         try:
             yield worker.handle
         finally:
@@ -108,6 +126,70 @@ class ModelWorkers:
                         worker.expires_at = time.monotonic() + self.idle_timeout_s
                     self._condition.notify_all()
                     self._wake.set()
+
+    def _start(self, model: str) -> _Worker:
+        try:
+            handle = self._start_worker(model)
+        except BaseException:
+            with self._guard:
+                self._starting.discard(model)
+            raise
+        worker = _Worker(model, handle, time.monotonic(), active_requests=1)
+        with self._guard:
+            self._starting.discard(model)
+            if self._closed:
+                self._stop_worker(handle)
+                raise RuntimeError("model worker manager is shutting down")
+            # A per-model lock makes this the unique live instance.
+            self._workers[model] = worker
+        return worker
+
+    def _admit(self, model: str, worker: _Worker | None):
+        """Stop the idle models `make_room` names; it refuses by raising."""
+        if self._make_room is None:
+            return
+        in_use: set[str] = set()
+        while True:
+            unload = self._make_room(
+                model, worker.handle if worker else None, self._neighbours(model, in_use))
+            taken = {name for name in unload if not self._evict(name)}
+            if taken <= in_use:
+                return
+            in_use |= taken  # a request reached them first: decide again
+
+    def _neighbours(self, model: str, in_use: set[str]) -> list[Neighbour]:
+        with self._guard:
+            loaded = [
+                Neighbour(name, worker.handle,
+                          bool(worker.active_requests) or name in in_use,
+                          worker.expires_at or 0.0)
+                for name, worker in self._workers.items()
+                if name != model and not self._handle_exited(worker.handle)
+            ]
+            loading = [Neighbour(name, None, True, 0.0)
+                       for name in self._starting if name != model]
+        return loaded + loading
+
+    def _evict(self, name: str) -> bool:
+        """Stop an idle worker now. False when a request holds or is taking it."""
+        lock = self._model_lock(name)
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            with self._guard:
+                worker = self._workers.get(name)
+                if worker is None:
+                    return True
+                if worker.active_requests:
+                    return False
+                del self._workers[name]
+            try:
+                self._stop_worker(worker.handle)
+            except Exception:
+                log.exception("failed to stop worker for model %s", name)
+            return True
+        finally:
+            lock.release()
 
     def reap(self, *, now: float | None = None) -> list[str]:
         """Stop and remove expired idle workers; exposed for deterministic tests."""
@@ -181,6 +263,8 @@ class ModelWorkers:
             "active_memory_bytes": mlx.get("active_memory_bytes"),
             "cache_memory_bytes": mlx.get("cache_memory_bytes"),
             "peak_memory_bytes": mlx.get("last_peak_memory_bytes"),
+            "memory_limit_bytes": (info.get("memory") or {}).get("limit_bytes"),
+            "memory_ceiling_bytes": (info.get("memory") or {}).get("ceiling_bytes"),
             "prompt_cache": info.get("prompt_cache"),
             "prompt_cap": info.get("prompt_cap"),
         }

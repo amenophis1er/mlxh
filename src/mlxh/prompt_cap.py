@@ -118,6 +118,13 @@ def memory_tokens(limit_bytes, active_bytes, cost):
     return max(FLOOR, int((free - copies * cost.get("fixed", 0)) / (copies * cost["per_token"])))
 
 
+def memory_bytes(tokens, active_bytes, cost):
+    """The memory a prompt of `tokens` plans on: memory_tokens the other way round."""
+    copies = cost.get("copies", 1)
+    working = copies * (cost.get("fixed", 0) + cost["per_token"] * tokens)
+    return int(active_bytes + cost.get("reserve", 0) + working / HEADROOM)
+
+
 def resolve(setting, context=None, memory=None):
     """The cap for one model. setting: max_prompt_tokens (0 auto, -1 off, N fixed)."""
     if setting < 0:

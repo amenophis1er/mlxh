@@ -151,6 +151,8 @@ class EngineLifecycle:
         self.runner = None
         self.prompt_cap = None  # set once the model is loaded
         self.memory_limit_bytes = self._resolve_memory_limit()
+        # the most this model plans to use: its limit, or less (see _resolve_prompt_cap)
+        self.memory_ceiling_bytes = self.memory_limit_bytes
         self.jobs: queue.Queue[Job] = queue.Queue()
         self.ready = threading.Event()
         self.failed: BaseException | None = None
@@ -404,9 +406,15 @@ class InferenceEngine(EngineLifecycle):
         except Exception as exc:
             print(f"[prompt] could not measure the cache: {exc}", flush=True)
         limit = self.memory_limit_bytes or int((total_ram_bytes() or 0) * 0.8)
-        return prompt_cap.resolve(
+        active = int(mx.get_active_memory())
+        cap = prompt_cap.resolve(
             0, prompt_cap.context_length(self.model_path),
-            prompt_cap.memory_tokens(limit, int(mx.get_active_memory()), cost))
+            prompt_cap.memory_tokens(limit, active, cost))
+        if cap.source == "context" and cap.memory_tokens:
+            # its context ends before its memory does: it will never fill the limit
+            self.memory_ceiling_bytes = min(
+                limit, prompt_cap.memory_bytes(cap.tokens, active, cost))
+        return cap
 
     def _enable_prompt_cache(self):
         banner = self.runner.enable_cache(self._prompt_cache_bytes())
@@ -611,6 +619,8 @@ class InferenceEngine(EngineLifecycle):
                              "image_generation": False,
                              "image_edits": self.supports_image_edits},
             "mlx": mlx_stats,
+            "memory": {"limit_bytes": self.memory_limit_bytes,
+                       "ceiling_bytes": self.memory_ceiling_bytes},
             "prompt_cache": (self.runner.cache_stats()
                              if getattr(self.runner, "cache_stats", None) else None),
             "prompt_cap": self.prompt_cap.as_dict() if self.prompt_cap else None,

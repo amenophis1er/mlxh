@@ -42,6 +42,9 @@ Server-side limits (see README "Server controls"):
   fails with **504**.
 - MLX memory is capped (default 80% of RAM); allocations beyond it fail the
   request with **500**, not the machine.
+- That cap is one budget for all the models a manager has loaded. Idle models
+  are unloaded to make room; a request for a model that does not fit beside
+  one that is working fails with **503** and says who holds the memory.
 
 A model's reasoning (`<think>…</think>`, or Inkling's thinking messages) never
 appears in the answer text. Each dialect returns it separately: chat
@@ -287,6 +290,7 @@ Returns the configuration and live diagnostics of this local server process:
     "cache_memory_bytes": 1200000000,
     "last_peak_memory_bytes": 13900000000
   },
+  "memory": {"limit_bytes": 54975581388, "ceiling_bytes": 54975581388},
   "runtime": {
     "engine_version": 1,
     "uptime_s": 3601,
@@ -313,7 +317,9 @@ Returns the configuration and live diagnostics of this local server process:
 Memory values are exact byte counts. `queue_depth` counts pending work, not the
 active generation; `busy` reports that separately. `last_peak_memory_bytes` is
 the stable peak snapshot from the last finished generation attempt (or model
-load before the first request). Config edits after startup are not reflected
+load before the first request). `memory.limit_bytes` is the limit this worker
+was given, and `memory.ceiling_bytes` the most it plans to use: less than the
+limit when its context length ends before its memory does. Config edits after startup are not reflected
 until restart. `mlxh status` presents this endpoint as a table and `mlxh status
 --json` adds the locally discovered `port` to the payload.
 

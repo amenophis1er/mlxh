@@ -91,7 +91,7 @@ Set persistently with `mlxh config <key> <value>`, or per run with
 |---|---|---|
 | `max_queued` | 4 | pending generations beyond the active one before 503 |
 | `max_tokens_cap` | 16384 | server-side ceiling on requested `max_tokens` (0 = off) |
-| `memory_limit_gb` | 0 = auto | MLX memory limit; auto caps at 80% of RAM, -1 disables |
+| `memory_limit_gb` | 0 = auto | memory for all loaded models together; auto is 80% of RAM, -1 disables (see below) |
 | `cache_limit_gb` | 0 (off) | MLX buffer-cache limit (frees memory between requests) |
 | `gen_timeout_s` | 600 | hard stop for a single generation (0 = off) |
 | `max_prompt_tokens` | 0 | reject larger prompts with a 400: 0 = each model's own limit (its context length, or what memory allows), N = the same limit for every model, -1 = off |
@@ -115,7 +115,8 @@ talking to the wrong one.
 `mlxh serve` is model-free: `GET /v1/models` lists installed models, and each
 API request's `model` selects an isolated worker. Workers load on first use,
 remain resident for `worker_idle_timeout_s` after their last request, and can
-serve concurrently with workers for other models. `mlxh serve NAME` remains
+serve concurrently with workers for other models when both fit in
+`memory_limit_gb`. `mlxh serve NAME` remains
 available as a directly pinned single-model server. The API manager defaults
 to localhost; expose it only behind your own authentication boundary.
 
@@ -131,8 +132,18 @@ KV cache grows with prompt length, and an unbounded request can exhaust RAM
 and freeze the whole machine. The server fails a request rather than take
 the machine down. Each model's prompt limit is worked out when it loads,
 from its context length and from what one token costs in its cache against
-the memory left under `memory_limit_gb`; `mlxh status` shows it. The
-estimate is per worker: several resident models share the same RAM. A long
+the memory left under `memory_limit_gb`; `mlxh status` shows it.
+
+`memory_limit_gb` is one budget for every model the manager has loaded. A
+model that has to load is given what the others leave, and plans its prompt
+limit on that. Idle models are unloaded to make room, the longest idle
+first. A model that is working keeps all it may grow to: a request for
+another model that does not fit beside it gets a 503 naming who holds the
+memory, instead of both running the machine out of RAM. A model whose
+context ends before its memory does (most small ones) only reserves what it
+can use, so small models still run side by side. The budget covers this
+manager's models only: a second mlxh server, or another app using the GPU,
+is not counted. A long
 prompt also takes time (Inkling 2 Mini: 37 s for 32k tokens, over 6 minutes
 for 128k on an M-series 64 GB machine). A prompt still being processed when
 `gen_timeout_s` passes is stopped at its next chunk with a 504, so raise
