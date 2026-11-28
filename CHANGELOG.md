@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.6 — 2026-11-28
+
 - **A long tool call no longer looks like a dead connection**: while the
   model writes a tool call, a stream has nothing to send, and keep-alives
   only went out when the model itself was idle. A file of a few thousand
