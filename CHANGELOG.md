@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **A long tool call no longer looks like a dead connection**: while the
+  model writes a tool call, a stream has nothing to send, and keep-alives
+  only went out when the model itself was idle. A file of a few thousand
+  tokens meant minutes of silence, so agent clients dropped the connection
+  (pi after 300 seconds: `UND_ERR_BODY_TIMEOUT`) and sent the same request
+  again, in a loop. A stream now sends a keep-alive whenever it has been
+  silent for 15 seconds, on chat completions, Responses and Anthropic.
+- **A streamed request stops when its client leaves**: generation used to
+  run to its end with nobody listening, and the client's retry waited
+  behind it. It is now cancelled within about 15 seconds.
+
 ## v0.2.5 — 2026-11-28
 
 - **Inkling 2 reads images**: `image_url` parts (chat completions), `image`

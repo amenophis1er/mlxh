@@ -297,9 +297,52 @@ def submit(body, source="openai"):
     if engine is None:
         raise HTTPException(503, "model engine is not configured")
     try:
-        return engine.submit(_request(body, source)).out
+        job = engine.submit(_request(body, source))
     except EngineError as exc:
         raise HTTPException(exc.status_code, exc.detail) from None
+    job.out.abandon = lambda: engine.cancel(job.request_id, expected_source=source)
+    return job.out
+
+
+QUIET = object()
+
+
+class _Pulse:
+    """Keeps a streamed answer audible, and notices when nobody is listening.
+
+    While the model writes a tool call there is nothing to send, and a client
+    that hears nothing for minutes drops the connection and asks again."""
+
+    every = 15.0
+
+    def __init__(self, chunks):
+        self.chunks, self.sent = chunks, time.monotonic()
+
+    def items(self):
+        """What the engine produces, with QUIET whenever a keep-alive is due."""
+        while True:
+            try:
+                item = self.chunks.get(timeout=self.every)
+            except queue.Empty:
+                yield QUIET
+                continue
+            if time.monotonic() - self.sent >= self.every:
+                yield QUIET
+            if item is None:
+                return
+            yield item
+
+    def watch(self, events):
+        """Pass events to the client; stop the generation if it leaves early."""
+        finished = False
+        try:
+            for event in events:
+                self.sent = time.monotonic()
+                yield event
+            finished = True
+        finally:
+            if not finished:
+                getattr(self.chunks, "abandon", lambda: None)()
 
 
 def shape_logprobs(token_id, token_lp, top_ids, top_lps, decode, as_ids):
@@ -474,6 +517,7 @@ def anthropic_messages(body: dict):
     msg_id = f"msg_{uuid.uuid4().hex[:24]}"
 
     if body.get("stream"):
+        pulse = _Pulse(chunks)
         def sse():
             ev = anth.sse_event
             parts, last, terminal, printed = [], None, None, 0
@@ -518,14 +562,10 @@ def anthropic_messages(body: dict):
                 "model": MODEL_ID, "content": [], "stop_reason": None,
                 "stop_sequence": None,
                 "usage": {"input_tokens": 0, "output_tokens": 0}}})
-            while True:
-                try:
-                    item = chunks.get(timeout=15)
-                except queue.Empty:
+            for item in pulse.items():
+                if item is QUIET:
                     yield ev("ping", {"type": "ping"})
                     continue
-                if item is None:
-                    break
                 if isinstance(item, GenerationTerminal):
                     terminal = item
                     continue
@@ -573,7 +613,7 @@ def anthropic_messages(body: dict):
                                            _cached_count(last, terminal))})
             yield ev("message_stop", {"type": "message_stop"})
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        return StreamingResponse(pulse.watch(sse()), media_type="text/event-stream")
 
     parts, thought, last, terminal = [], [], None, None
     while True:
@@ -610,6 +650,7 @@ def openai_responses(body: dict):
     resp_id = f"resp_{uuid.uuid4().hex[:24]}"
 
     if body.get("stream"):
+        pulse = _Pulse(chunks)
         def sse():
             ev = oresp.sse_event
             yield ev("response.created", {
@@ -646,14 +687,10 @@ def openai_responses(body: dict):
                                  delta=delta)
                 printed += len(delta)
 
-            while True:
-                try:
-                    item = chunks.get(timeout=15)
-                except queue.Empty:
+            for item in pulse.items():
+                if item is QUIET:
                     yield ": ping\n\n"
                     continue
-                if item is None:
-                    break
                 if isinstance(item, GenerationTerminal):
                     terminal = item
                     continue
@@ -714,7 +751,7 @@ def openai_responses(body: dict):
                 "type": "response.incomplete" if timed_out else "response.completed",
                 "response": response})
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        return StreamingResponse(pulse.watch(sse()), media_type="text/event-stream")
 
     parts, thought, last, terminal = [], [], None, None
     while True:
@@ -895,6 +932,7 @@ def chat_completions(body: dict):
     fmt = _tool_format()
 
     if body.get("stream"):
+        pulse = _Pulse(chunks)
         def chunk_of(delta, finish=None, usage=None):
             payload = {
                 "id": completion_id, "object": "chat.completion.chunk",
@@ -911,14 +949,10 @@ def chat_completions(body: dict):
             yield chunk_of({"role": "assistant"})
             last, terminal, thought = None, None, _Reasoning()
             parts = []
-            while True:
-                try:
-                    item = chunks.get(timeout=15)
-                except queue.Empty:
+            for item in pulse.items():
+                if item is QUIET:
                     yield ": ping\n\n"
                     continue
-                if item is None:
-                    break
                 if isinstance(item, GenerationTerminal):
                     terminal = item
                     continue
@@ -955,7 +989,7 @@ def chat_completions(body: dict):
             yield chunk_of({}, finish=finish, usage=usage_of(last, terminal))
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        return StreamingResponse(pulse.watch(sse()), media_type="text/event-stream")
 
     parts, thought, last, terminal, logprobs_content = [], [], None, None, []
     while True:
