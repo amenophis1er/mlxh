@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.5 — 2026-11-28
+
 - **Inkling 2 reads images**: `image_url` parts (chat completions), `image`
   blocks (Anthropic) and `input_image` (Responses) now reach Inkling 2's
   vision encoder, in user messages and in tool results, at their place among
