@@ -2,13 +2,15 @@
 
 ## Unreleased
 
+## v0.2.8 — 2026-11-28
+
 - **Browser clients work**: a browser extension, or a page served from this
   machine, could send a request and then not read the answer, because the
   server never answered the browser's CORS check; clients showed it as a
   network error. The server now names those origins in its replies and
   answers preflight requests. Other websites still cannot read answers.
-  The new `cors_origins` setting chooses who can: `local` (the default),
-  `*`, `off`, or exact origins.
+  The new `cors_origins` setting (or `mlxh serve --cors-origins`) chooses
+  who can: `local` (the default), `*`, `off`, or exact origins.
 
 ## v0.2.7 — 2026-11-28
 
