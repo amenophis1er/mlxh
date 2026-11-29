@@ -101,6 +101,7 @@ Set persistently with `mlxh config <key> <value>`, or per run with
 | `max_image_pixels` | 4194304 | image width × height ceiling (also subject to model limits). For Inkling 2 it also applies to images sent in: one that is larger, or would cost more tokens than a square image of that size, is scaled down to fit |
 | `image_steps` | 0 | image denoising steps; 0 uses the selected model's MFLUX default, maximum 100 |
 | `worker_idle_timeout_s` | 300 | manager only: unload an idle worker after this many seconds; 0 unloads immediately |
+| `cors_origins` | local | browser clients that may read the server's answers: `local` (browser extensions and pages served from this machine), `*` (any website), `off`, or exact origins such as `https://app.example.com`; several can be given, separated by commas |
 
 `mlxh status` shows live memory, queue, traffic, and process statistics for
 the local server; use `mlxh status --json` for scripts.
@@ -119,6 +120,11 @@ serve concurrently with workers for other models when both fit in
 `memory_limit_gb`. `mlxh serve NAME` remains
 available as a directly pinned single-model server. The API manager defaults
 to localhost; expose it only behind your own authentication boundary.
+
+Browser extensions and pages served from this machine (`http://localhost:3000`
+and the like) can use the API directly: the server answers their CORS checks.
+Other websites cannot read its answers unless `cors_origins` names them; `*`
+lets any page you visit use your models, so name the site instead when you can.
 
 To keep the API manager available across logins, run `mlxh service install`.
 The per-user

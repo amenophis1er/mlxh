@@ -43,6 +43,8 @@ Config keys (mlxh config <key> <value>):
   max_image_pixels    image width * height ceiling (4194304)
   image_steps         denoising steps, 0 = model default (0)
   worker_idle_timeout_s unload idle manager workers after this many seconds (300)
+  cors_origins        browser clients that may read answers: local (extensions
+                      and pages on this machine), *, off, or origins (local)
 
 State lives under $MLXH_HOME (default ~/.mlxh): venv, app code, config,
 models, HF cache. Uninstall removes exactly that plus the launcher.
@@ -87,6 +89,7 @@ DEFAULTS = {
     "max_image_pixels": 4194304,
     "image_steps": 0,
     "worker_idle_timeout_s": 300,
+    "cors_origins": "local",
 }
 def _bool(v):
     if v.lower() in ("1", "true", "on", "yes"):
@@ -103,6 +106,11 @@ def _idle_timeout(v):
     return value
 
 
+def _origins(v):
+    from .browser_access import checked
+    return checked(v)
+
+
 KEY_TYPES = {
     "port": int, "host": str, "models_dir": str, "max_queued": int,
     "max_tokens_cap": int, "memory_limit_gb": float, "cache_limit_gb": float,
@@ -111,6 +119,7 @@ KEY_TYPES = {
     "thinking": str, "chat_tools": _bool, "service_model": str,
     "max_image_pixels": int, "image_steps": int,
     "worker_idle_timeout_s": _idle_timeout,
+    "cors_origins": _origins,
 }
 
 SERVICE_LABEL = "com.mlxh.serve"
@@ -602,6 +611,7 @@ def serve_argv(cfg, name, path, overrides=None):
         "--thinking", str(pick("thinking")),
         "--max-image-pixels", str(pick("max_image_pixels")),
         "--image-steps", str(pick("image_steps")),
+        "--cors-origins", str(pick("cors_origins")),
     ]
 
 
@@ -1575,8 +1585,9 @@ def cmd_config(args):
     try:
         cfg[args.key] = KEY_TYPES[args.key](args.value)
     except ValueError:
-        kind = {_bool: "bool", _idle_timeout: "non-negative number"}.get(
-            KEY_TYPES[args.key], KEY_TYPES[args.key].__name__)
+        kinds = {_bool: "bool", _idle_timeout: "non-negative number",
+                 _origins: "list of local, *, off, or origins like https://example.com"}
+        kind = kinds.get(KEY_TYPES[args.key], KEY_TYPES[args.key].__name__)
         ui.fail(f"'{args.key}' expects a {kind}")
     save_config(cfg)
     ui.ok(f"{args.key} = {cfg[args.key]}")

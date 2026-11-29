@@ -112,7 +112,8 @@ def test_inkling_models_are_served_from_their_own_runtime(tmp_path, monkeypatch)
     monkeypatch.setattr(cli, "_ensure_inkling_runtime", lambda **_: "/inkling/python")
     cfg = {k: 1 for k in ("port", "host", "max_queued", "max_tokens_cap", "memory_limit_gb",
                           "cache_limit_gb", "gen_timeout_s", "max_prompt_tokens", "prompt_cache",
-                          "prompt_cache_gb", "thinking", "max_image_pixels", "image_steps")}
+                          "prompt_cache_gb", "thinking", "max_image_pixels", "image_steps",
+                          "cors_origins")}
     argv = cli.serve_argv(cfg, "ink", model)
     assert argv[:2] == ["/inkling/python", "-I"]
     assert cli.serve_argv(cfg, "qwen", other)[0] == cli.sys.executable

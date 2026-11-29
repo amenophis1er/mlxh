@@ -17,6 +17,12 @@ Three client dialects are served side by side:
 
 Plus `GET /mlxh/info` (mlxh-specific).
 
+Browser clients: the server answers CORS checks, preflight requests
+included, for the origins `cors_origins` names. By default those are browser
+extensions and pages served from this machine. A preflight from any other
+origin gets a **403**; its other requests run, and the browser keeps the
+answer from the page.
+
 ## Execution model
 
 Each worker runs one generation at a time (no continuous batching). Further

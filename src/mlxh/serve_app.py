@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import anthropic_compat as anth
+from . import browser_access
 from . import reasoning
 from . import responses_compat as oresp
 from .engine import (
@@ -105,6 +106,7 @@ async def lifespan(_app):
 
 app = FastAPI(title="mlxh", lifespan=lifespan)
 app.add_middleware(PrivateBodyLimitMiddleware)
+app.add_middleware(browser_access.BrowserAccess, setting=lambda: SETTINGS["cors_origins"])
 
 
 @app.exception_handler(reasoning.ReasoningError)
@@ -126,6 +128,7 @@ SETTINGS = {
     "thinking": "auto",     # reasoning mode: auto (model default) / on / off
     "max_image_pixels": 4194304,
     "image_steps": 0,
+    "cors_origins": browser_access.DEFAULT,  # browser origins that may read answers
 }
 
 
@@ -1054,6 +1057,7 @@ def main():
                     default=SETTINGS["thinking"])
     ap.add_argument("--max-image-pixels", type=int, default=4194304)
     ap.add_argument("--image-steps", type=int, default=0)
+    ap.add_argument("--cors-origins", default=SETTINGS["cors_origins"])
     args = ap.parse_args()
     SETTINGS.update(
         max_queued=args.max_queued, max_tokens_cap=args.max_tokens_cap,
@@ -1063,6 +1067,7 @@ def main():
         prompt_cache_gb=args.prompt_cache_gb,
         thinking=args.thinking,
         max_image_pixels=args.max_image_pixels, image_steps=args.image_steps,
+        cors_origins=args.cors_origins,
     )
     MODEL_ID = args.name or Path(args.model_path).name
     from .image_models import model_kind

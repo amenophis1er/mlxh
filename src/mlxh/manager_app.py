@@ -22,7 +22,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from . import memory_budget
+from . import browser_access, memory_budget
 from .model_workers import ModelWorkers
 
 log = logging.getLogger("mlxh.manager")
@@ -309,6 +309,8 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="mlxh model manager", lifespan=lifespan)
+app.add_middleware(browser_access.BrowserAccess,
+                   setting=lambda: CFG.get("cors_origins", browser_access.DEFAULT))
 
 
 @app.get("/mlxh/info")
