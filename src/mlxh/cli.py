@@ -611,7 +611,7 @@ def serve_argv(cfg, name, path, overrides=None):
         "--thinking", str(pick("thinking")),
         "--max-image-pixels", str(pick("max_image_pixels")),
         "--image-steps", str(pick("image_steps")),
-        "--cors-origins", str(pick("cors_origins")),
+        "--cors-origins=" + str(pick("cors_origins")),  # one word: it may start with "-"
     ]
 
 
@@ -622,7 +622,7 @@ def cmd_serve(args):
                   "memory_limit_gb", "cache_limit_gb", "gen_timeout_s",
                   "max_prompt_tokens", "prompt_cache", "prompt_cache_gb",
                   "thinking", "max_image_pixels", "image_steps",
-                  "worker_idle_timeout_s")}
+                  "worker_idle_timeout_s", "cors_origins")}
     if not args.name:
         argv = [sys.executable, "-m", "mlxh.manager_app"]
         for key, value in overrides.items():
@@ -1643,7 +1643,7 @@ def cmd_home(parser):
                      max_prompt_tokens=None, prompt_cache=None,
                      prompt_cache_gb=None, thinking=None,
                      max_image_pixels=None, image_steps=None,
-                     worker_idle_timeout_s=None))
+                     worker_idle_timeout_s=None, cors_origins=None))
 
 
 def cmd_uninstall(args):
@@ -1810,6 +1810,8 @@ def main():
     p.add_argument("--image-steps", type=int)
     p.add_argument("--worker-idle-timeout-s", type=float,
                    help="manager: idle seconds before unload (0 unloads immediately)")
+    p.add_argument("--cors-origins", type=_origins,
+                   help="browser clients that may read answers: local, *, off, or origins")
     p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("status", help="show live stats of the running server")
