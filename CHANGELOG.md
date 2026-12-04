@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.10 — 2026-12-04
+
 - **Models that also take images keep their prompt cache when memory is not
   plentiful** (Bonsai 2 and 2.5, and other models whose cache cannot be cut
   back). mlx-vlm 0.7.1 priced such a cache by the most expensive token it had
