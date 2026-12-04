@@ -43,8 +43,10 @@ not kept. `usage` reports the tokens skipped as cached.
 Models that also take images are served through mlx-vlm, which keeps its own
 cache and may decline to keep or restore one when free memory is short: the
 request then reads its whole prompt again. The worker log says so (`[apc]
-prompt cache not kept or not restored`), and `mlxh status` counts it as
-`refused` in the PROMPT CACHE column.
+prompt cache short of memory in this request`), and `mlxh status` counts it
+as `refused` in the PROMPT CACHE column, beside the size of what is kept.
+mlx-vlm does not count every such case: a cache that stays at 0.0 GB after
+long prompts has kept nothing either.
 
 Server-side limits (see README "Server controls"):
 

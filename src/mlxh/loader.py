@@ -116,6 +116,7 @@ class VLMRunner:
     def __init__(self, model, processor, config):
         self.model, self.processor, self.config = model, processor, config
         self.apc = None
+        self._pool = None  # see cache_stats
         self._deadline = None  # set while a request's prompt is being processed
         language_model = getattr(model, "language_model", None)
         if language_model is not None:
@@ -137,36 +138,47 @@ class VLMRunner:
         from mlx_vlm.apc import APCManager
         self.apc = APCManager(num_blocks=num_blocks, block_size=block_size)
         self._pool_tokens = num_blocks * block_size
+        self._read_pool()
         return (f"[apc] prompt cache enabled ({num_blocks * block_size // 1000}k-token "
                 "block pool; prompt_cache_gb does not apply to mlx-vlm models)")
 
     def cache_stats(self):
+        """The pool as it was when the last request started or ended. Read by
+        the status endpoint about once a second, which must not wait for the
+        pool's lock: a request holds it while it copies a cache."""
+        return self._pool
+
+    def _read_pool(self):
+        """Refresh cache_stats, on the thread that generates. Returns how often
+        the pool has, for want of memory, declined to keep or restore a cache,
+        and how many entries it has dropped."""
         if self.apc is None:
-            return None
+            return 0, 0
         pool = self.apc.stats_snapshot()
-        return {
+        self._pool = {
             "bytes": int(pool["resident_bytes"]),
             "max_bytes": int(pool["memory_max_bytes"]),
             "hits": pool["lookups_hit"],
-            "misses": pool["lookups_miss"],
             "cached_tokens_total": pool["matched_tokens"],
             "refused": pool["memory_skips"],
+            "dropped": pool["memory_evictions"],
         }
+        return self._pool["refused"], self._pool["dropped"]
 
-    def _refused(self):
-        """How often the pool has declined to keep or restore a cache for want
-        of memory. It says so nowhere else: the request just reads its whole
-        prompt again."""
-        return self.apc.stats_snapshot()["memory_skips"] if self.apc is not None else 0
-
-    def _report_refused(self, before):
-        refused = self._refused() - before
-        if refused:
-            pool = self.cache_stats()
-            print(f"[apc] prompt cache not kept or not restored ({refused}x in this request): "
-                  f"mlx-vlm found too little free memory "
-                  f"(pool {pool['bytes'] / 2**30:.1f} of {pool['max_bytes'] / 2**30:.1f} GB)",
-                  flush=True)
+    def _report_pool(self, before, reused):
+        """mlx-vlm says nowhere that it gave a cache up: the request just reads
+        its whole prompt again. Never in the way of the request's own outcome."""
+        try:
+            refused, dropped = (now - then for now, then in zip(self._read_pool(), before))
+            # An entry dropped to make room for a newer one is the pool at work.
+            # Dropped in a request that reused nothing, it may be what was needed.
+            if refused or (dropped and not reused):
+                print(f"[apc] prompt cache short of memory in this request: {refused} not kept "
+                      f"or not restored, {dropped} dropped "
+                      f"(pool {self._pool['bytes'] / 2**30:.1f} of "
+                      f"{self._pool['max_bytes'] / 2**30:.1f} GB)", flush=True)
+        except Exception as exc:
+            print(f"[apc] pool statistics unavailable: {exc}", flush=True)
 
     def prompt_cost(self):
         """What a prompt token costs in memory (see prompt_cap.memory_tokens).
@@ -181,8 +193,9 @@ class VLMRunner:
     def template(self, messages, num_images=0, tools=None, thinking=None, effort=None):
         from mlx_vlm.prompt_utils import apply_chat_template
         kwargs = {"tools": tools} if tools else {}
-        if thinking is not None:
-            kwargs["enable_thinking"] = thinking
+        # Said outright: left out, mlx-vlm 0.8 leaves it to the template, and
+        # these models then reason unless told not to. Before, it meant off.
+        kwargs["enable_thinking"] = bool(thinking)
         return apply_chat_template(
             self.processor, self.config, messages, num_images=num_images, **kwargs
         )
@@ -190,11 +203,11 @@ class VLMRunner:
     def stream(self, prompt, images=None, max_tokens=1024, temperature=None,
                top_p=None, logits_processors=None, deadline=None):
         from mlx_vlm import stream_generate
-        kwargs = {}
-        if temperature is not None:
-            kwargs["temperature"] = temperature
-        if top_p is not None:
-            kwargs["top_p"] = top_p
+        # Said outright: what is left out, mlx-vlm 0.8 takes from the model's
+        # generation_config.json (often temperature 1 with top-k), and a request
+        # that sets nothing would stop giving the same answer twice.
+        kwargs = {"temperature": 0.0 if temperature is None else temperature,
+                  "top_p": 1.0 if top_p is None else top_p, "top_k": 0}
         if logits_processors:
             kwargs["logits_processors"] = logits_processors
         if self.apc is not None:
@@ -202,17 +215,18 @@ class VLMRunner:
         # The deadline only guards prompt processing: once a token is out,
         # the engine stops a late generation between tokens and keeps the text.
         self._deadline = deadline
-        refused = self._refused()
+        before, reused = self._read_pool(), 0
         try:
             for response in stream_generate(
                 self.model, self.processor, prompt,
                 image=images or None, max_tokens=max_tokens, **kwargs,
             ):
                 self._deadline = None
+                reused = getattr(response, "cached_tokens", 0) or reused
                 yield response
         finally:
             self._deadline = None
-            self._report_refused(refused)
+            self._report_pool(before, reused)
 
     def decode_token(self, token_id: int) -> str:
         return self.processor.tokenizer.decode([token_id])

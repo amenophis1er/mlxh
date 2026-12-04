@@ -13,6 +13,12 @@
 - **A cache refused for want of memory is no longer silent** on those
   models: the worker log says so, and `mlxh status` counts it (`refused`) and
   shows the size of the cache and its hits, as it does for text models.
+- Requests are answered as before on those models: one that sets no
+  temperature still gets the same answer every time, and reasoning stays off
+  unless asked for. (mlx-vlm 0.8 would otherwise take both from the model's
+  own files.) One thing does change: a model folder that brings its own
+  Python file for its architecture (`model_file` in its config.json) is no
+  longer loaded with it, because mlx-vlm stopped running such code unasked.
 
 ## v0.2.9 — 2026-12-04
 
