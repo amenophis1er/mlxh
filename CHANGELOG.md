@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **A new conversation reuses the system text and tools of an earlier one**
+  on models whose cache cannot be cut back (Inkling 2). Such a cache is only
+  reusable where a copy of it was stored, and the only copy was at the end
+  of each prompt, so two conversations with the same system prompt shared
+  nothing: an agent that starts a conversation per task read its whole
+  prompt again every time. A copy is now also kept where the part that
+  conversations share ends, found from the chat template's own output, and
+  it is the last thing the cache evicts. Models whose cache can be cut back
+  already did this and are unchanged.
+
 ## v0.2.8 — 2026-11-28
 
 - **Browser clients work**: a browser extension, or a page served from this

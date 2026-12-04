@@ -29,9 +29,15 @@ Each worker runs one generation at a time (no continuous batching). Further
 requests for that model queue, up to `max_queued`; beyond that the worker
 answers **503**. Different workers run independently and may execute
 concurrently.
-A job always runs to completion once started, even if the client disconnects.
-With `prompt_cache` on (default), requests sharing a prefix with the previous
-request skip reprocessing those tokens.
+A streaming request is stopped when its client disconnects; one that is not
+streamed runs to completion once started.
+With `prompt_cache` on (default), a request skips the tokens it shares with an
+earlier one that is still cached: the next turn of a conversation, and a new
+conversation that starts with the same system text and tools. For a model
+whose cache cannot be cut back (Inkling 2), what a new conversation reuses is
+exactly that opening, up to where its first message begins, so the system
+text and the tools must be the same to the token. `usage` reports the tokens
+skipped as cached.
 
 Server-side limits (see README "Server controls"):
 

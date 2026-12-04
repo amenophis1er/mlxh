@@ -207,8 +207,11 @@ Practical notes:
   without MCP servers, cutting the prompt from ~50k to ~16k tokens — start
   there. For full-MCP sessions, raise `max_prompt_tokens` accordingly and
   make sure the model + context fits your memory.
-- The prompt cache makes follow-up turns fast; the first turn still pays
-  full prompt processing (~40s on a 12B for Claude Code's core prompt).
+- The prompt cache makes follow-up turns fast. A conversation's first turn
+  pays full prompt processing (~40s on a 12B for Claude Code's core prompt)
+  only when nothing cached starts the same way: a new conversation with the
+  same system text and tools as an earlier one reuses that part, and reads
+  only its own first message.
 - If the local model errors, Claude Code may silently fall back to a real
   Anthropic model on your account — watch for its "Switched to …" notice.
 - Model advice: a 12B-class stock model works well; heavily-compressed

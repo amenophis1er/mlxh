@@ -627,3 +627,314 @@ def test_text_prompts_never_ask_for_embeddings(linear, monkeypatch):
     monkeypatch.setattr(mlx_lm, "stream_generate", spying)
     run(linear, [1, 2, 3, 4])
     assert "input_embeddings" not in seen
+
+
+# --- the opening other conversations share (system text and tools) ---
+
+from mlxh.loader import SharedPrompt  # noqa: E402
+
+OPENING = [1, 2, 3, 4]
+
+
+def mail(*rest, shared=len(OPENING)):
+    """A new conversation: the shared opening, then its own first message."""
+    return SharedPrompt([*OPENING, *rest], shared)
+
+
+def kinds(runner):
+    return {tuple(tokens): kind for kind, queue in runner.prompt_cache._lru._lrus.items()
+            for _, tokens in queue}
+
+
+def test_a_non_trimmable_cache_also_keeps_the_opening_conversations_share(linear):
+    run(linear, mail(5, 6, 7))
+    # the opening, then the rest of the prompt but its last token, which mlx-lm takes
+    assert linear.model.calls == [[1, 2, 3, 4], [5, 6]]
+    assert fake_stream_generate.calls == [[7]]
+    assert kinds(linear) == {(1, 2, 3, 4): "system", (1, 2, 3, 4, 5, 6): "user",
+                             (1, 2, 3, 4, 5, 6, 7, 100, 101): "assistant"}
+
+
+def test_a_new_conversation_starts_from_the_shared_opening(linear):
+    run(linear, mail(5, 6, 7))
+    out = run(linear, mail(8, 9, 10))
+    assert out[0].cached_tokens == 4 and out[0].prompt_tokens == 7
+    assert linear.model.calls[2:] == [[8, 9]], "the opening is not read again"
+    assert fake_stream_generate.calls[-1] == [10]
+    assert linear.cache_stats()["hits"] == 1 and linear.cache_stats()["misses"] == 1
+    assert kinds(linear)[(1, 2, 3, 4)] == "system"
+
+
+def test_another_system_text_shares_nothing(linear):
+    run(linear, mail(5, 6, 7))
+    out = run(linear, SharedPrompt([1, 2, 3, 99, 8, 9, 10], 4))
+    assert out[0].cached_tokens == 0
+    assert linear.model.calls[2:] == [[1, 2, 3, 99], [8, 9]]
+    assert kinds(linear)[(1, 2, 3, 99)] == "system"
+
+
+def test_a_repeat_and_a_next_turn_still_start_from_the_end_of_the_prompt(linear):
+    run(linear, mail(5, 6, 7))
+    again = run(linear, mail(5, 6, 7))
+    assert again[0].cached_tokens == 6 and fake_stream_generate.calls[-1] == [7]
+    turn = run(linear, mail(5, 6, 7, 50, 51, 8, 9))
+    assert turn[0].cached_tokens == 6
+    assert linear.model.calls[2:] == [[7, 50, 51, 8]], "no second copy of the opening"
+
+
+def test_the_opening_and_other_conversations_outlive_a_conversations_clean_up(linear):
+    run(linear, mail(5, 6, 7))
+    run(linear, mail(8, 9, 10))
+    run(linear, mail(5, 6, 7, 50, 51, 11, 12))      # the first conversation goes on
+    stored = kinds(linear)
+    assert stored[(1, 2, 3, 4)] == "system"
+    # the other conversation keeps its snapshot and its reply
+    assert stored[(1, 2, 3, 4, 8, 9)] == "user"
+    assert stored[(1, 2, 3, 4, 8, 9, 10, 100, 101)] == "assistant"
+    # this one's reply that the history dropped is gone, as before
+    assert (1, 2, 3, 4, 5, 6, 7, 100, 101) not in stored
+    assert run(linear, mail(13, 14, 15))[0].cached_tokens == 4
+
+
+def test_the_cap_still_evicts_and_the_opening_goes_last(linear):
+    linear.prompt_cache.max_bytes = 21000      # opening 8000, snapshot 12000, reply 18000
+    run(linear, mail(5, 6, 7))
+    assert linear.cache_stats()["bytes"] <= 21000
+    assert kinds(linear) == {(1, 2, 3, 4): "system", (1, 2, 3, 4, 5, 6): "user"}
+    linear.prompt_cache.max_bytes = 7000       # not even the opening fits
+    run(linear, SharedPrompt([9, 8, 7, 6, 5, 4, 3], 4))
+    assert linear.cache_stats()["bytes"] <= 7000
+
+
+def test_the_answer_is_the_same_started_from_the_opening_or_from_nothing(linear, monkeypatch):
+    def offsets(runner, key):
+        return [layer.offset for layer in runner.prompt_cache._trie.get(runner._cache_key, key)
+                .prompt_cache]
+
+    run(linear, mail(5, 6, 7))
+    hit = run(linear, mail(8, 9, 10))
+    hit_fed, hit_state = fake_stream_generate.calls[-1], offsets(linear, [1, 2, 3, 4, 8, 9])
+
+    fresh = TextRunner(Model(trimmable=False), Tokenizer())
+    fresh.enable_cache(max_bytes=10**9)
+    miss = run(fresh, mail(8, 9, 10))
+    assert [r.token for r in hit] == [r.token for r in miss]
+    assert hit_fed == fake_stream_generate.calls[-1] == [10]
+    assert hit_state == offsets(fresh, [1, 2, 3, 4, 8, 9]) == [6, 6]
+    # the part after the opening is read in the same pieces either way
+    assert linear.model.calls[-1] == fresh.model.calls[-1] == [8, 9]
+
+
+def test_a_request_goes_on_in_the_chunks_of_the_one_that_stored_the_opening(linear, monkeypatch):
+    import functools
+    monkeypatch.setattr(TextRunner, "_prefill_snapshot",
+                        functools.partialmethod(TextRunner._prefill_snapshot, step=2))
+    run(linear, SharedPrompt([1, 2, 3, 5, 6, 7, 8, 9], 3))
+    assert linear.model.calls == [[1, 2], [3], [5, 6], [7, 8]]
+    run(linear, SharedPrompt([1, 2, 3, 15, 16, 17, 18, 19], 3))
+    assert linear.model.calls[4:] == [[15, 16], [17, 18]]
+
+
+@pytest.mark.parametrize("prompt,calls", [
+    (SharedPrompt([1, 2, 3, 4], 3), [[1, 2, 3]]),         # it ends where the snapshot is taken anyway
+    (SharedPrompt([1, 2, 3, 4], 4), [[1, 2, 3]]),         # the whole prompt
+    (SharedPrompt([1, 2, 3, 4], 9), [[1, 2, 3]]),         # more than the prompt
+    (SharedPrompt([1, 2, 3, 4], 0), [[1, 2, 3]]),         # nothing
+    ([1, 2, 3, 4], [[1, 2, 3]]),                          # a prompt that says nothing
+])
+def test_an_opening_that_leaves_nothing_after_it_is_not_stored(linear, prompt, calls, monkeypatch):
+    stored, insert = [], linear.prompt_cache.insert_cache
+    monkeypatch.setattr(linear.prompt_cache, "insert_cache", lambda *a, cache_type="assistant":
+                        (stored.append(cache_type), insert(*a, cache_type=cache_type)))
+    run(linear, prompt)
+    assert linear.model.calls == calls
+    assert stored == ["assistant", "user"], "no copy that the snapshot would only replace"
+
+
+def test_a_longer_opening_is_reached_from_a_shorter_one(linear):
+    run(linear, mail(5, 6, 7))
+    out = run(linear, SharedPrompt([1, 2, 3, 4, 5, 6, 20, 21, 22], 6))
+    # found: the first conversation's own snapshot, which is this opening already
+    assert out[0].cached_tokens == 6 and linear.model.calls[2:] == [[20, 21]]
+    out = run(linear, SharedPrompt([1, 2, 3, 4, 30, 31, 32, 33, 34], 6))
+    assert out[0].cached_tokens == 4
+    assert linear.model.calls[3:] == [[30, 31], [32, 33]]
+    assert kinds(linear)[(1, 2, 3, 4, 30, 31)] == "system"
+
+
+def test_a_trimmable_cache_stores_no_opening(runner):
+    run(runner, mail(5, 6, 7))
+    assert runner.model.calls == [] and "system" not in kinds(runner).values()
+    assert run(runner, mail(8, 9, 10))[0].cached_tokens == 4, "it is trimmed back instead"
+
+
+def test_a_request_that_fails_later_leaves_the_opening(linear, monkeypatch):
+    def exploding(model, tokenizer, prompt, max_tokens=1, **kwargs):
+        yield Resp(100, len(prompt))
+        raise RuntimeError("metal oom")
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", exploding)
+    with pytest.raises(RuntimeError):
+        run(linear, mail(5, 6, 7))
+    assert kinds(linear) == {(1, 2, 3, 4): "system"}
+    monkeypatch.setattr(mlx_lm, "stream_generate", fake_stream_generate)
+    assert run(linear, mail(8, 9, 10))[0].cached_tokens == 4
+
+
+def test_a_request_that_fails_inside_the_opening_stores_nothing(linear, monkeypatch):
+    def failing(self, cache, tokens, step=2048, deadline=None, embeddings=None):
+        raise RuntimeError("metal oom")
+
+    monkeypatch.setattr(TextRunner, "_prefill_snapshot", failing)
+    with pytest.raises(RuntimeError):
+        run(linear, mail(5, 6, 7))
+    assert kinds(linear) == {}
+
+
+def test_a_prompt_that_runs_out_of_time_after_the_opening_keeps_it(linear, monkeypatch):
+    late = iter([False, True])       # the opening in time, then late
+    monkeypatch.setattr(loader, "_past", lambda deadline: next(late))
+    with pytest.raises(PromptTimeout):
+        list(linear.stream(mail(5, 6, 7), max_tokens=2, deadline=123.0))
+    assert kinds(linear) == {(1, 2, 3, 4): "system"}
+
+
+def test_an_opening_before_an_image_is_stored_under_its_tokens(seeing):
+    tokens = [1, 2, 3, IMG, IMG, 4, 5]
+    prompt = loader.ImagePrompt(tokens, [1, 2, 3, -7, -7, 4, 5], [(3, 5, "px")])
+    prompt.shared = 2
+    run(seeing, prompt)
+    assert seeing.model.calls == [[1, 2], [3, IMG, IMG, 4]]
+    assert seeing.model.embedded == seeing.model.calls, "each part gets its own rows"
+    assert fake_stream_generate.embedded == [[5]]
+    assert kinds(seeing) == {(1, 2): "system", (1, 2, 3, -7, -7, 4): "user",
+                             (1, 2, 3, -7, -7, 4, 5, 100, 101): "assistant"}
+
+
+# --- where the opening ends: read off the template ---
+
+ROLE = {"system": 3, "user": 4, "assistant": 5}
+
+
+class ChatTokenizer(Tokenizer):
+    """A header token per message, a token per character, tools before or
+    after the system text."""
+
+    def __init__(self, tools_first=True, refuses=()):
+        self.tools_first, self.refuses, self.renders = tools_first, refuses, 0
+
+    def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=True,
+                            tools=None, **kwargs):
+        self.renders += 1
+        if any(m["content"] in self.refuses for m in messages):
+            raise ValueError("no")
+        listed = [token for tool in tools or [] for token in (2, *map(ord, tool))]
+        system = [token for m in messages if m["role"] == "system"
+                  for token in (3, *map(ord, m["content"]))]
+        rest = [token for m in messages if m["role"] != "system"
+                for token in (ROLE[m["role"]], *map(ord, m["content"]))]
+        return [1, *(listed + system if self.tools_first else system + listed), *rest, 9]
+
+
+RULES = {"role": "system", "content": "r" * 70}
+
+
+def chat(*texts):
+    return [RULES, *({"role": "user", "content": text} for text in texts)]
+
+
+@pytest.fixture
+def talking(linear):
+    linear.tokenizer = ChatTokenizer()
+    return linear
+
+
+def test_the_opening_ends_where_the_first_message_starts(talking):
+    prompt = talking.template(chat("hello"))
+    assert isinstance(prompt, SharedPrompt)
+    assert list(prompt) == [1, 3, *[ord("r")] * 70, 4, *map(ord, "hello"), 9]
+    assert prompt.shared == 73      # the start, the system text, the first turn's header
+    assert talking.template(chat("other", ))[:prompt.shared] == prompt[:prompt.shared]
+
+
+@pytest.mark.parametrize("tools_first", [True, False])
+def test_the_tools_are_part_of_the_opening_wherever_the_template_puts_them(talking, tools_first):
+    talking.tokenizer = ChatTokenizer(tools_first)
+    prompt = talking.template(chat("hello"), tools=["t" * 20])
+    assert prompt.shared == 73 + 21
+    other = talking.template(chat("hello"), tools=["u" * 20])
+    assert other.shared == 73 + 21 and other[:94] != prompt[:94]
+
+
+@pytest.mark.parametrize("first", ["0 mails", "x-ray", "00", "x"])
+def test_a_first_message_that_starts_like_a_probe_does_not_move_the_boundary(talking, first):
+    assert talking.template(chat(first)).shared == 73
+
+
+def test_the_opening_is_worked_out_once_for_a_system_text_and_its_settings(talking):
+    talking.template(chat("one"))
+    assert talking.tokenizer.renders == 3       # the prompt, and two probes
+    talking.template(chat("two", ))
+    talking.template(chat("one", "two"))
+    assert talking.tokenizer.renders == 5
+    talking.template(chat("one"), tools=["t"])
+    talking.template(chat("one"), thinking=False)
+    assert talking.tokenizer.renders == 11
+    talking.template([{"role": "system", "content": "s" * 70}, {"role": "user", "content": "one"}])
+    assert talking.tokenizer.renders == 14
+
+
+def test_only_the_last_openings_are_remembered(talking):
+    for n in range(talking._OPENINGS + 3):
+        talking.template([{"role": "system", "content": f"{n}" * 70},
+                          {"role": "user", "content": "one"}])
+    assert len(talking._openings) == talking._OPENINGS
+
+
+def test_a_short_opening_is_not_marked(talking):
+    prompt = talking.template([{"role": "user", "content": "hello"}])
+    assert type(prompt) is list and prompt == [1, 4, *map(ord, "hello"), 9]
+    talking.shared_min = 2
+    assert talking.template([{"role": "user", "content": "hello"}]).shared == 2
+
+
+def test_a_conversation_of_system_messages_only_is_marked_up_to_their_end(talking):
+    prompt = talking.template([RULES])
+    assert prompt.shared == 72 and len(prompt) == 73
+
+
+def test_a_template_that_refuses_the_probe_marks_nothing(talking):
+    talking.tokenizer = ChatTokenizer(refuses=("0",))
+    assert type(talking.template(chat("hello"))) is list
+    with pytest.raises(ValueError):      # the prompt's own refusal is still the caller's
+        talking.template(chat("0"))
+
+
+def test_a_trimmable_model_renders_its_prompt_once_and_marks_nothing(runner):
+    runner.tokenizer = ChatTokenizer()
+    assert type(runner.template(chat("hello"))) is list
+    assert runner.tokenizer.renders == 1
+
+
+def test_a_runner_without_the_cache_marks_nothing():
+    plain = TextRunner(Model(trimmable=False), ChatTokenizer())
+    assert type(plain.template(chat("hello"))) is list and plain.tokenizer.renders == 1
+
+
+def test_an_image_prompt_is_marked_no_further_than_its_first_image(talking):
+    opening = talking.template(chat("hello"))[:73]
+    tokens = [*opening, 50, IMG, IMG, 51, 9]
+    seen = loader.ImagePrompt(tokens, [*opening, 50, -7, -7, 51, 9], [(74, 76, "px")])
+    marked = talking._mark_shared(seen, chat("hello"), {}, lambda messages: [*opening, 50, IMG, 9])
+    assert marked is seen and marked.shared == 73
+    early = loader.ImagePrompt(tokens, list(tokens), [(70, 72, "px")])
+    assert talking._mark_shared(early, chat("hi"), {"a": 1}, lambda m: list(tokens)).shared == 70
+    assert loader.ImagePrompt([1], [1], []).shared == 0
+
+
+def test_a_marked_prompt_reaches_the_cache(talking):
+    run(talking, talking.template(chat("mail one")))
+    out = run(talking, talking.template(chat("mail two")))
+    # the opening and no more: "mail " is shared too, but nothing was stored there
+    assert out[0].cached_tokens == 73
+    assert talking.model.calls[2:] == [list(map(ord, "mail two"))]

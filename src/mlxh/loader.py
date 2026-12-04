@@ -50,9 +50,30 @@ class ImagePrompt(list):
     of that image, since two images of one size give the same tokens.
     images: (first placeholder, token after the last, pixels) per image."""
 
+    shared = 0  # see SharedPrompt
+
     def __init__(self, tokens, cache_key, images):
         super().__init__(tokens)
         self.cache_key, self.images = cache_key, images
+
+
+class SharedPrompt(list):
+    """Prompt tokens, the first `shared` of which open every conversation
+    that has the same system text and tools."""
+
+    def __init__(self, tokens, shared):
+        super().__init__(tokens)
+        self.shared = shared
+
+
+def _common_length(*sequences):
+    """How many leading items the sequences have in common."""
+    count = 0
+    for items in zip(*sequences):
+        if any(item != items[0] for item in items):
+            break
+        count += 1
+    return count
 
 
 def _past(deadline):
@@ -175,6 +196,8 @@ class TextRunner:
     def __init__(self, model, tokenizer):
         self.model, self.tokenizer = model, tokenizer
         self.prompt_cache = None
+        self._marks_shared = False
+        self._openings = {}
         self.cache_hits = 0
         self.cache_misses = 0
         self.cached_tokens_total = 0
@@ -185,12 +208,16 @@ class TextRunner:
         Mirrors mlx_lm.server: entries are keyed by prompt + generated tokens
         so the next agent turn (which echoes the assistant reply) hits. A
         cache that cannot be trimmed also keeps a snapshot taken at the end of
-        the prompt (see stream). The LRU is bounded by bytes and entries;
-        eviction happens on insert.
+        the prompt, and one where the part other conversations share ends
+        (see stream). The LRU is bounded by bytes and entries; eviction
+        happens on insert.
         """
-        from mlx_lm.models.cache import LRUPromptCache
+        from mlx_lm.models.cache import LRUPromptCache, can_trim_prompt_cache, make_prompt_cache
         self.prompt_cache = LRUPromptCache(max_size=max_entries, max_bytes=int(max_bytes))
         self._cache_key = "model"  # trie key; nn.Module itself is not hashable
+        # A trimmable cache is cut back to whatever two prompts share; only one
+        # that cannot be needs to be told where that is.
+        self._marks_shared = not can_trim_prompt_cache(make_prompt_cache(self.model))
         return f"[cache] prefix cache enabled (cap {max_bytes / 1e9:.1f} GB, prompt_cache_gb overrides)"
 
     def prompt_cost(self):
@@ -240,9 +267,54 @@ class TextRunner:
         kwargs = {"tools": tools} if tools else {}
         if thinking is not None:
             kwargs["enable_thinking"] = thinking
-        return self.tokenizer.apply_chat_template(
-            messages, tokenize=True, add_generation_prompt=True, **kwargs
-        )
+
+        def render(messages):
+            return self.tokenizer.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True, **kwargs)
+
+        return self._mark_shared(render(messages), messages, kwargs, render)
+
+    shared_min = 64   # a shorter shared part is not worth a copy of the cache
+    _OPENINGS = 8     # system texts and tool lists remembered
+    _PROBES = ("0", "x")
+
+    def _mark_shared(self, prompt, messages, settings, render):
+        """`prompt`, knowing how many of its first tokens another conversation
+        with the same system text and tools starts with too."""
+        if not self._marks_shared:
+            return prompt
+        shared = _common_length(prompt, self._opening(messages, settings, render))
+        images = getattr(prompt, "images", ())
+        if images:  # an image is told apart by its key, not by its tokens
+            shared = min(shared, images[0][0])
+        if shared < self.shared_min:
+            return prompt
+        if isinstance(prompt, ImagePrompt):
+            prompt.shared = shared
+            return prompt
+        return SharedPrompt(prompt, shared)
+
+    def _opening(self, messages, settings, render):
+        """The tokens every conversation with these system messages and
+        settings (the tools among them) starts with: what two renders with
+        another first message have in common. Where that ends depends on the
+        template (tools before or after the system text, a header for the
+        first turn), so it is read off the template's own output."""
+        head = next((i for i, m in enumerate(messages) if m.get("role") != "system"),
+                    len(messages))
+        mark = hashlib.sha256(json.dumps(
+            [messages[:head], settings], sort_keys=True, default=str).encode()).digest()
+        if mark not in self._openings:
+            try:
+                probes = [render([*messages[:head], {"role": "user", "content": text}])
+                          for text in self._PROBES]
+                opening = probes[0][:_common_length(*probes)]
+            except Exception:  # a template that turns the probe down: nothing shared, nothing lost
+                opening = []
+            if len(self._openings) >= self._OPENINGS:
+                self._openings.pop(next(iter(self._openings)))
+            self._openings[mark] = opening
+        return self._openings[mark]
 
     def stream(self, prompt, images=None, max_tokens=1024, temperature=None,
                top_p=None, logits_processors=None, deadline=None):
@@ -279,12 +351,27 @@ class TextRunner:
             embeddings = self._embeddings(source, cached)
             if key is not None and self._wants_snapshot(cache, prompt, key):
                 started = time.perf_counter()
-                head, last = ((None, None) if embeddings is None
-                              else (embeddings[:-1], embeddings[-1:]))
+
+                def rows(part):
+                    return None if embeddings is None else embeddings[part]
+
+                # tokens of this prompt that other conversations start with too
+                ahead = getattr(source, "shared", 0) - cached
+                if 0 < ahead < len(prompt) - 1:
+                    # Stored at once: it is whole and sound whatever becomes of
+                    # this request, and the next conversation needs it.
+                    self.prompt_cache.insert_cache(
+                        self._cache_key, key[:cached + ahead], self._prefill_snapshot(
+                            cache, prompt[:ahead], deadline=deadline,
+                            embeddings=rows(slice(None, ahead))),
+                        cache_type="system")
+                else:
+                    ahead = 0
                 snapshot = (key[:-1], self._prefill_snapshot(
-                    cache, prompt[:-1], deadline=deadline, embeddings=head))
+                    cache, prompt[ahead:-1], deadline=deadline,
+                    embeddings=rows(slice(ahead, -1))))
                 prefill_s = time.perf_counter() - started
-                prompt, embeddings = prompt[-1:], last
+                prompt, embeddings = prompt[-1:], rows(slice(-1, None))
             if embeddings is not None:
                 kwargs["input_embeddings"] = embeddings
             for response in stream_generate(
@@ -338,10 +425,10 @@ class TextRunner:
             raise PromptTimeout(processed, total)
 
     def _prefill_snapshot(self, cache, tokens, step=2048, deadline=None, embeddings=None):
-        """Process all but the last prompt token, as mlx_lm's generate_step
-        does (same chunks, same stream, same wired limit: a miss computes
-        exactly what it would uncached), and return a copy of the cache at
-        that point."""
+        """Process `tokens` as mlx_lm's generate_step does (same chunk size,
+        same stream, same wired limit) and return a copy of the cache at that
+        point. A request that restores the copy goes on in the same chunks as
+        the one that made it."""
         import mlx.core as mx
         from mlx_lm.generate import generation_stream, wired_limit
         with wired_limit(self.model, [generation_stream]), mx.stream(generation_stream):
@@ -358,7 +445,8 @@ class TextRunner:
         """Before a snapshot at `key` is stored, drop what it makes dead weight:
         the conversation's earlier entries (strict prefixes of key) and the
         replies stored after them that the conversation did not keep (they
-        extend one of those prefixes but not key). The previous snapshot stays:
+        extend one of those prefixes but not key). The opening shared with other
+        conversations stays, and so does the previous snapshot:
         a client that forks the history for a side request (a title, a
         suggestion) must not leave the real next turn without a cache.
         Untrimmable entries are never dropped by the LRU itself, so without
@@ -372,7 +460,10 @@ class TextRunner:
         def extends(tokens, prefix):
             return len(tokens) > len(prefix) and tokens[:len(prefix)] == prefix
 
-        prefixes = [tokens for _, tokens in stored if extends(key, tokens)]
+        # A "system" entry is the opening other conversations share: it is
+        # not this conversation's to drop, nor are the replies that follow it.
+        prefixes = [tokens for kind, tokens in stored
+                    if kind != "system" and extends(key, tokens)]
         previous = max((tokens for kind, tokens in stored
                         if kind == "user" and tokens in prefixes), key=len, default=None)
         stale = [tokens for kind, tokens in stored
@@ -499,6 +590,11 @@ class InklingRunner(TextRunner):
             effort = "none"
         if effort is not None:
             kwargs["reasoning_effort"] = effort
+        return self._mark_shared(
+            self._tokens(messages, kwargs), messages, kwargs,
+            lambda messages: self._render(messages, tokenize=True, **kwargs))
+
+    def _tokens(self, messages, kwargs):
         files = _image_files(messages)
         if not files:
             return self._render(messages, tokenize=True, **kwargs)
