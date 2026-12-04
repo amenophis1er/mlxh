@@ -40,6 +40,11 @@ says: as a rule the system text and the tools, which must then be the same
 to the token, and for a template that writes the reasoning setting there
 (Inkling 2 does) the same setting too. An opening of fewer than 64 tokens is
 not kept. `usage` reports the tokens skipped as cached.
+Models that also take images are served through mlx-vlm, which keeps its own
+cache and may decline to keep or restore one when free memory is short: the
+request then reads its whole prompt again. The worker log says so (`[apc]
+prompt cache not kept or not restored`), and `mlxh status` counts it as
+`refused` in the PROMPT CACHE column.
 
 Server-side limits (see README "Server controls"):
 

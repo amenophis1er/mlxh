@@ -140,6 +140,34 @@ class VLMRunner:
         return (f"[apc] prompt cache enabled ({num_blocks * block_size // 1000}k-token "
                 "block pool; prompt_cache_gb does not apply to mlx-vlm models)")
 
+    def cache_stats(self):
+        if self.apc is None:
+            return None
+        pool = self.apc.stats_snapshot()
+        return {
+            "bytes": int(pool["resident_bytes"]),
+            "max_bytes": int(pool["memory_max_bytes"]),
+            "hits": pool["lookups_hit"],
+            "misses": pool["lookups_miss"],
+            "cached_tokens_total": pool["matched_tokens"],
+            "refused": pool["memory_skips"],
+        }
+
+    def _refused(self):
+        """How often the pool has declined to keep or restore a cache for want
+        of memory. It says so nowhere else: the request just reads its whole
+        prompt again."""
+        return self.apc.stats_snapshot()["memory_skips"] if self.apc is not None else 0
+
+    def _report_refused(self, before):
+        refused = self._refused() - before
+        if refused:
+            pool = self.cache_stats()
+            print(f"[apc] prompt cache not kept or not restored ({refused}x in this request): "
+                  f"mlx-vlm found too little free memory "
+                  f"(pool {pool['bytes'] / 2**30:.1f} of {pool['max_bytes'] / 2**30:.1f} GB)",
+                  flush=True)
+
     def prompt_cost(self):
         """What a prompt token costs in memory (see prompt_cap.memory_tokens).
         With the block pool on, a request holds its cache and the copy the
@@ -174,6 +202,7 @@ class VLMRunner:
         # The deadline only guards prompt processing: once a token is out,
         # the engine stops a late generation between tokens and keeps the text.
         self._deadline = deadline
+        refused = self._refused()
         try:
             for response in stream_generate(
                 self.model, self.processor, prompt,
@@ -183,6 +212,7 @@ class VLMRunner:
                 yield response
         finally:
             self._deadline = None
+            self._report_refused(refused)
 
     def decode_token(self, token_id: int) -> str:
         return self.processor.tokenizer.decode([token_id])

@@ -300,8 +300,10 @@ def cmd_search(args):
 def _format_prompt_cache(stats):
     if not stats:
         return "—"
-    return (f"{stats['entries']} seq {_format_gb(stats['bytes'])}"
-            f" ({stats['hits']} hits)")
+    # mlx-vlm's pool counts no sequences, and can refuse one for want of memory
+    kept = f"{stats['entries']} seq " if "entries" in stats else ""
+    refused = f", {stats['refused']} refused" if stats.get("refused") else ""
+    return f"{kept}{_format_gb(stats['bytes'])} ({stats['hits']} hits{refused})"
 
 
 def _format_prompt_cap(cap):

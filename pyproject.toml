@@ -22,7 +22,7 @@ classifiers = [
 dependencies = [
     "mlx>=0.32,<0.33",
     "mlx-lm==0.31.3",
-    "mlx-vlm==0.7.1",
+    "mlx-vlm==0.8.3",
     "transformers>=5.5",
     "numpy>=2.0",
     "tokenizers>=0.21",
@@ -53,6 +53,11 @@ packages = ["src/mlxh"]
 
 [dependency-groups]
 dev = ["pytest>=8"]
+
+[tool.uv]
+# MLX runs on Apple Silicon only. The lock file is not solved for Linux, where
+# mflux asks for an older mlx than mlx-vlm accepts.
+environments = ["sys_platform == 'darwin'"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

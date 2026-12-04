@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Models that also take images keep their prompt cache when memory is not
+  plentiful** (Bonsai 2 and 2.5, and other models whose cache cannot be cut
+  back). mlx-vlm 0.7.1 priced such a cache by the most expensive token it had
+  seen, and a short request made every later token look six to ten times
+  dearer than it is: with another model loaded, it then dropped its cache at
+  the start of every request, and follow-up turns read their whole prompt
+  again (30 s and more instead of 1 to 3). mlxh now uses mlx-vlm 0.8.3,
+  which counts the fixed part of a cache apart from the part that grows.
+- **A cache refused for want of memory is no longer silent** on those
+  models: the worker log says so, and `mlxh status` counts it (`refused`) and
+  shows the size of the cache and its hits, as it does for text models.
+
 ## v0.2.9 — 2026-12-04
 
 - **A new conversation reuses the system text and tools of an earlier one**
