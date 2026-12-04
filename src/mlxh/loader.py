@@ -283,7 +283,10 @@ class TextRunner:
         with the same system text and tools starts with too."""
         if not self._marks_shared:
             return prompt
-        shared = _common_length(prompt, self._opening(messages, settings, render))
+        opening = self._opening(messages, settings, render)
+        shared = _common_length(prompt, opening)
+        if shared < len(opening):  # remembered from another day? a template may write the date
+            shared = _common_length(prompt, self._opening(messages, settings, render, again=True))
         images = getattr(prompt, "images", ())
         if images:  # an image is told apart by its key, not by its tokens
             shared = min(shared, images[0][0])
@@ -294,7 +297,7 @@ class TextRunner:
             return prompt
         return SharedPrompt(prompt, shared)
 
-    def _opening(self, messages, settings, render):
+    def _opening(self, messages, settings, render, again=False):
         """The tokens every conversation with these system messages and
         settings (the tools among them) starts with: what two renders with
         another first message have in common. Where that ends depends on the
@@ -304,14 +307,14 @@ class TextRunner:
                     len(messages))
         mark = hashlib.sha256(json.dumps(
             [messages[:head], settings], sort_keys=True, default=str).encode()).digest()
-        if mark not in self._openings:
+        if again or mark not in self._openings:
             try:
                 probes = [render([*messages[:head], {"role": "user", "content": text}])
                           for text in self._PROBES]
                 opening = probes[0][:_common_length(*probes)]
             except Exception:  # a template that turns the probe down: nothing shared, nothing lost
                 opening = []
-            if len(self._openings) >= self._OPENINGS:
+            if mark not in self._openings and len(self._openings) >= self._OPENINGS:
                 self._openings.pop(next(iter(self._openings)))
             self._openings[mark] = opening
         return self._openings[mark]
@@ -355,21 +358,25 @@ class TextRunner:
                 def rows(part):
                     return None if embeddings is None else embeddings[part]
 
+                shared, whole = getattr(source, "shared", 0), len(prompt) - 1
                 # tokens of this prompt that other conversations start with too
-                ahead = getattr(source, "shared", 0) - cached
-                if 0 < ahead < len(prompt) - 1:
-                    # Stored at once: it is whole and sound whatever becomes of
-                    # this request, and the next conversation needs it.
-                    self.prompt_cache.insert_cache(
-                        self._cache_key, key[:cached + ahead], self._prefill_snapshot(
-                            cache, prompt[:ahead], deadline=deadline,
-                            embeddings=rows(slice(None, ahead))),
-                        cache_type="system")
+                ahead = shared - cached
+                if 0 < ahead < whole:
+                    opening = self._prefill_snapshot(
+                        cache, prompt[:ahead], deadline=deadline,
+                        embeddings=rows(slice(None, ahead)), span=(0, whole))
+                    if self._has_room_beside(opening, shared, len(key) - 1):
+                        # Stored at once: it is whole and sound whatever becomes
+                        # of this request, and the next conversation needs it.
+                        self.prompt_cache.insert_cache(
+                            self._cache_key, key[:shared], opening, cache_type="system")
                 else:
                     ahead = 0
+                # a prompt that ends with its opening: the snapshot is the opening
+                kind = "system" if len(key) - 1 == shared else "user"
                 snapshot = (key[:-1], self._prefill_snapshot(
                     cache, prompt[ahead:-1], deadline=deadline,
-                    embeddings=rows(slice(ahead, -1))))
+                    embeddings=rows(slice(ahead, -1)), span=(ahead, whole)), kind)
                 prefill_s = time.perf_counter() - started
                 prompt, embeddings = prompt[-1:], rows(slice(-1, None))
             if embeddings is not None:
@@ -394,13 +401,23 @@ class TextRunner:
             raise
         finally:
             # The LRU enforces the byte cap on insert (superseded prefixes are
-            # dropped first), so a failed request never evicts anything.
+            # dropped first), so a failed request evicts nothing, but for the
+            # opening it read and stored on its way.
             if completed and snapshot is not None:
                 self._drop_superseded(snapshot[0])
             if completed and key is not None and len(key) > processed + cached:
                 self.prompt_cache.insert_cache(self._cache_key, key, cache)
             if completed and snapshot is not None:
-                self.prompt_cache.insert_cache(self._cache_key, *snapshot, cache_type="user")
+                self.prompt_cache.insert_cache(
+                    self._cache_key, snapshot[0], snapshot[1], cache_type=snapshot[2])
+
+    def _has_room_beside(self, opening, shared, whole):
+        """Whether the conversation's own snapshot, of `whole` tokens, still
+        fits under the cap beside this copy of its first `shared`. If not the
+        LRU would give up the snapshot for it, and every turn of the
+        conversation would start from the opening again."""
+        size = sum(layer.nbytes for layer in opening)
+        return size * (1 + whole / shared) <= self.prompt_cache.max_bytes
 
     def _embeddings(self, prompt, cached):
         """What the model takes in place of the tokens after the first
@@ -424,16 +441,19 @@ class TextRunner:
         if processed < total and _past(deadline):
             raise PromptTimeout(processed, total)
 
-    def _prefill_snapshot(self, cache, tokens, step=2048, deadline=None, embeddings=None):
+    def _prefill_snapshot(self, cache, tokens, step=2048, deadline=None, embeddings=None,
+                          span=None):
         """Process `tokens` as mlx_lm's generate_step does (same chunk size,
         same stream, same wired limit) and return a copy of the cache at that
         point. A request that restores the copy goes on in the same chunks as
-        the one that made it."""
+        the one that made it. `span`: where these tokens start in what is
+        being prefilled, and how long that is, for a timeout to report."""
         import mlx.core as mx
         from mlx_lm.generate import generation_stream, wired_limit
         with wired_limit(self.model, [generation_stream]), mx.stream(generation_stream):
+            before, total = span or (0, len(tokens))
             for start in range(0, len(tokens), step):
-                self._still_in_time(deadline, start, len(tokens))
+                self._still_in_time(deadline, before + start, total)
                 chunk = slice(start, start + step)
                 extra = {} if embeddings is None else {"input_embeddings": embeddings[chunk][None]}
                 self.model(mx.array(tokens[chunk])[None], cache=cache, **extra)

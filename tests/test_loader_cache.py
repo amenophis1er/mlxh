@@ -261,7 +261,7 @@ def test_non_trimmable_failed_or_unsound_requests_store_no_snapshot(linear, monk
 def test_non_trimmable_failed_prefill_keeps_earlier_entries(linear, monkeypatch):
     run(linear, [1, 2, 3, 4])
 
-    def failing(self, cache, tokens, step=2048, deadline=None, embeddings=None):
+    def failing(self, cache, tokens, step=2048, deadline=None, embeddings=None, span=None):
         raise RuntimeError("metal oom")
 
     monkeypatch.setattr(TextRunner, "_prefill_snapshot", failing)
@@ -696,7 +696,7 @@ def test_the_opening_and_other_conversations_outlive_a_conversations_clean_up(li
     assert run(linear, mail(13, 14, 15))[0].cached_tokens == 4
 
 
-def test_the_cap_still_evicts_and_the_opening_goes_last(linear):
+def test_the_cap_still_evicts_and_the_opening_outlives_the_reply(linear):
     linear.prompt_cache.max_bytes = 21000      # opening 8000, snapshot 12000, reply 18000
     run(linear, mail(5, 6, 7))
     assert linear.cache_stats()["bytes"] <= 21000
@@ -704,6 +704,34 @@ def test_the_cap_still_evicts_and_the_opening_goes_last(linear):
     linear.prompt_cache.max_bytes = 7000       # not even the opening fits
     run(linear, SharedPrompt([9, 8, 7, 6, 5, 4, 3], 4))
     assert linear.cache_stats()["bytes"] <= 7000
+
+
+def test_openings_do_not_crowd_out_the_snapshots_of_conversations(linear):
+    """mlx-lm evicts from the kind it holds most of: an opening goes once
+    openings outnumber the snapshots, however recent it is."""
+    linear.prompt_cache.max_size = 2
+    for first in (10, 20, 30):                # three system texts, one conversation each
+        run(linear, SharedPrompt([first, 2, 3, 4, 5, 6, 7], 4))
+    stored = kinds(linear)
+    assert sorted(stored.values()) == ["system", "user"]
+    assert stored[(30, 2, 3, 4, 5, 6)] == "user", "the last conversation can go on"
+
+
+def test_a_copy_is_taken_of_a_cache_whose_work_is_done(linear):
+    """The state is asked for after each chunk: what is still to compute
+    would otherwise fail, or be paid for, in whoever restores the copy."""
+    read = []
+
+    class Watched(FakeLinear):
+        @property
+        def state(self):
+            read.append(self.offset)
+            return self.offset
+
+    cache = [Watched(), Watched()]
+    copied = linear._prefill_snapshot(cache, [1, 2, 3, 4, 5], step=2)
+    assert read == [2, 2, 4, 4, 5, 5]
+    assert [layer.offset for layer in copied] == [5, 5] and copied[0] is not cache[0]
 
 
 def test_the_answer_is_the_same_started_from_the_opening_or_from_nothing(linear, monkeypatch):
@@ -735,20 +763,42 @@ def test_a_request_goes_on_in_the_chunks_of_the_one_that_stored_the_opening(line
     assert linear.model.calls[4:] == [[15, 16], [17, 18]]
 
 
-@pytest.mark.parametrize("prompt,calls", [
-    (SharedPrompt([1, 2, 3, 4], 3), [[1, 2, 3]]),         # it ends where the snapshot is taken anyway
-    (SharedPrompt([1, 2, 3, 4], 4), [[1, 2, 3]]),         # the whole prompt
-    (SharedPrompt([1, 2, 3, 4], 9), [[1, 2, 3]]),         # more than the prompt
-    (SharedPrompt([1, 2, 3, 4], 0), [[1, 2, 3]]),         # nothing
-    ([1, 2, 3, 4], [[1, 2, 3]]),                          # a prompt that says nothing
+@pytest.mark.parametrize("prompt,kind", [
+    (SharedPrompt([1, 2, 3, 4], 3), "system"),      # it ends where the snapshot is taken: that is it
+    (SharedPrompt([1, 2, 3, 4], 4), "user"),        # the whole prompt
+    (SharedPrompt([1, 2, 3, 4], 9), "user"),        # more than the prompt
+    (SharedPrompt([1, 2, 3, 4], 0), "user"),        # nothing
+    ([1, 2, 3, 4], "user"),                         # a prompt that says nothing
 ])
-def test_an_opening_that_leaves_nothing_after_it_is_not_stored(linear, prompt, calls, monkeypatch):
+def test_an_opening_with_nothing_after_it_takes_no_copy_of_its_own(linear, prompt, kind, monkeypatch):
     stored, insert = [], linear.prompt_cache.insert_cache
     monkeypatch.setattr(linear.prompt_cache, "insert_cache", lambda *a, cache_type="assistant":
                         (stored.append(cache_type), insert(*a, cache_type=cache_type)))
     run(linear, prompt)
-    assert linear.model.calls == calls
-    assert stored == ["assistant", "user"], "no copy that the snapshot would only replace"
+    assert linear.model.calls == [[1, 2, 3]]
+    assert stored == ["assistant", kind], "one snapshot, no copy it would only replace"
+
+
+def test_an_opening_that_is_a_conversations_whole_prompt_survives_the_others(linear):
+    run(linear, mail(5))                              # an empty first message, or nearly
+    assert kinds(linear)[(1, 2, 3, 4)] == "system"
+    run(linear, mail(8, 9, 10))
+    run(linear, mail(8, 9, 10, 50, 51, 11, 12))       # another conversation tidies up after itself
+    assert kinds(linear)[(1, 2, 3, 4)] == "system"
+    assert run(linear, mail(13, 14, 15))[0].cached_tokens == 4
+
+
+def test_an_opening_is_not_kept_at_the_cost_of_the_conversations_own_snapshot(linear):
+    """Under a cap too small for both, the conversation keeps what its next
+    turn needs, as it did before openings were stored."""
+    linear.prompt_cache.max_bytes = 19000     # opening 8000 + snapshot 12000 would not fit
+    run(linear, mail(5, 6, 7))
+    assert linear.model.calls == [[1, 2, 3, 4], [5, 6]]
+    assert kinds(linear) == {(1, 2, 3, 4, 5, 6): "user"}
+    assert run(linear, mail(5, 6, 7, 50, 51, 8, 9))[0].cached_tokens == 6
+    linear.prompt_cache.max_bytes = 20000     # it fits exactly
+    run(linear, SharedPrompt([9, 8, 7, 6, 5, 4, 3], 4))
+    assert kinds(linear)[(9, 8, 7, 6)] == "system"
 
 
 def test_a_longer_opening_is_reached_from_a_shorter_one(linear):
@@ -782,7 +832,7 @@ def test_a_request_that_fails_later_leaves_the_opening(linear, monkeypatch):
 
 
 def test_a_request_that_fails_inside_the_opening_stores_nothing(linear, monkeypatch):
-    def failing(self, cache, tokens, step=2048, deadline=None, embeddings=None):
+    def failing(self, cache, tokens, step=2048, deadline=None, embeddings=None, span=None):
         raise RuntimeError("metal oom")
 
     monkeypatch.setattr(TextRunner, "_prefill_snapshot", failing)
@@ -794,9 +844,19 @@ def test_a_request_that_fails_inside_the_opening_stores_nothing(linear, monkeypa
 def test_a_prompt_that_runs_out_of_time_after_the_opening_keeps_it(linear, monkeypatch):
     late = iter([False, True])       # the opening in time, then late
     monkeypatch.setattr(loader, "_past", lambda deadline: next(late))
-    with pytest.raises(PromptTimeout):
+    with pytest.raises(PromptTimeout) as err:
         list(linear.stream(mail(5, 6, 7), max_tokens=2, deadline=123.0))
     assert kinds(linear) == {(1, 2, 3, 4): "system"}
+    # counted over everything this request had to prefill, not over the second part
+    assert (err.value.processed, err.value.total) == (4, 6)
+
+
+def test_a_prompt_that_runs_out_of_time_inside_the_opening_stores_nothing(linear, monkeypatch):
+    monkeypatch.setattr(loader, "_past", lambda deadline: deadline is not None)
+    with pytest.raises(PromptTimeout) as err:
+        list(linear.stream(mail(5, 6, 7), max_tokens=2, deadline=123.0))
+    assert kinds(linear) == {} and linear.model.calls == []
+    assert (err.value.processed, err.value.total) == (0, 6)
 
 
 def test_an_opening_before_an_image_is_stored_under_its_tokens(seeing):
@@ -823,14 +883,18 @@ class ChatTokenizer(Tokenizer):
     def __init__(self, tools_first=True, refuses=()):
         self.tools_first, self.refuses, self.renders = tools_first, refuses, 0
 
+    today = ""    # a template may write the date after the system text
+
     def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=True,
-                            tools=None, **kwargs):
+                            tools=None, reasoning_effort=None, **kwargs):
         self.renders += 1
         if any(m["content"] in self.refuses for m in messages):
             raise ValueError("no")
         listed = [token for tool in tools or [] for token in (2, *map(ord, tool))]
         system = [token for m in messages if m["role"] == "system"
                   for token in (3, *map(ord, m["content"]))]
+        system += [7, *map(ord, reasoning_effort)] if reasoning_effort else []
+        system += [8, *map(ord, self.today)] if self.today else []
         rest = [token for m in messages if m["role"] != "system"
                 for token in (ROLE[m["role"]], *map(ord, m["content"]))]
         return [1, *(listed + system if self.tools_first else system + listed), *rest, 9]
@@ -938,3 +1002,73 @@ def test_a_marked_prompt_reaches_the_cache(talking):
     # the opening and no more: "mail " is shared too, but nothing was stored there
     assert out[0].cached_tokens == 73
     assert talking.model.calls[2:] == [list(map(ord, "mail two"))]
+
+
+def test_the_shortest_opening_worth_a_copy_is_marked_and_one_token_less_is_not(talking):
+    def system(length):       # the start, a header and the text, the first turn's header
+        return [{"role": "system", "content": "r" * (length - 3)}, {"role": "user", "content": "hi"}]
+
+    assert talking.shared_min == 64
+    assert talking.template(system(64)).shared == 64
+    assert type(talking.template(system(63))) is list
+
+
+def test_the_opening_ends_with_the_system_messages_whoever_speaks_next(talking):
+    prompt = talking.template([RULES, {"role": "assistant", "content": "a"},
+                               {"role": "user", "content": "b"}])
+    assert prompt.shared == 72      # not the assistant's turn: another conversation has another
+
+
+def test_the_openings_forgotten_are_the_oldest(talking):
+    def ask(n):
+        talking.template([{"role": "system", "content": f"{n}" * 70},
+                          {"role": "user", "content": "one"}])
+
+    for n in range(talking._OPENINGS + 1):
+        ask(n)
+    renders = talking.tokenizer.renders
+    ask(talking._OPENINGS)
+    assert talking.tokenizer.renders == renders + 1, "the newest is still known"
+    ask(0)
+    assert talking.tokenizer.renders == renders + 4, "the oldest is worked out again"
+
+
+def test_an_opening_remembered_from_another_day_is_worked_out_again(talking):
+    talking.tokenizer.today = "monday"
+    assert talking.template(chat("one")).shared == 73 + 1 + len("monday")
+    talking.tokenizer.today = "tuesday"
+    renders = talking.tokenizer.renders
+    assert talking.template(chat("one")).shared == 73 + 1 + len("tuesday")
+    assert talking.tokenizer.renders == renders + 3
+    assert talking.template(chat("two")).shared == 73 + 1 + len("tuesday")
+    assert talking.tokenizer.renders == renders + 4, "and remembered as it is now"
+    assert len(talking._openings) == 1
+
+
+def test_working_an_opening_out_again_forgets_no_other(talking):
+    def ask(n):
+        talking.template([{"role": "system", "content": f"{n}" * 70},
+                          {"role": "user", "content": "one"}])
+
+    for n in range(talking._OPENINGS):
+        ask(n)
+    talking.tokenizer.today = "tuesday"
+    ask(3)                                   # known, but from another day
+    talking.tokenizer.today = ""
+    renders = talking.tokenizer.renders
+    ask(0)
+    assert talking.tokenizer.renders == renders + 1, "the oldest is still known"
+
+
+def test_the_inkling_runner_marks_its_prompts_with_its_own_settings(monkeypatch):
+    monkeypatch.setattr(cache_mod, "make_prompt_cache", lambda model: [FakeLinear(), FakeKV()])
+    inkling = loader.InklingRunner(Model(trimmable=False), ChatTokenizer())
+    inkling.enable_cache(max_bytes=10**9)
+    prompt = inkling.template(chat("hello"), tools=["t" * 20], effort="low")
+    assert isinstance(prompt, SharedPrompt)
+    # tools, system text, the effort the template writes after it, the first turn's header
+    assert prompt.shared == 1 + 21 + 71 + (1 + len("low")) + 1
+    assert inkling.template(chat("hello"), thinking=False).shared == 1 + 71 + (1 + len("none")) + 1
+    assert inkling.template(chat("hello")).shared == 73
+    plain = loader.InklingRunner(Model(trimmable=False), ChatTokenizer())
+    assert type(plain.template(chat("hello"))) is list, "without the cache nothing is marked"

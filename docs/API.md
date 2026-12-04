@@ -33,11 +33,13 @@ A streaming request is stopped when its client disconnects; one that is not
 streamed runs to completion once started.
 With `prompt_cache` on (default), a request skips the tokens it shares with an
 earlier one that is still cached: the next turn of a conversation, and a new
-conversation that starts with the same system text and tools. For a model
-whose cache cannot be cut back (Inkling 2), what a new conversation reuses is
-exactly that opening, up to where its first message begins, so the system
-text and the tools must be the same to the token. `usage` reports the tokens
-skipped as cached.
+conversation whose prompt starts like an earlier one's. For a model whose
+cache cannot be cut back (Inkling 2), what a new conversation reuses is the
+opening that its chat template renders the same whatever the first message
+says: as a rule the system text and the tools, which must then be the same
+to the token, and for a template that writes the reasoning setting there
+(Inkling 2 does) the same setting too. An opening of fewer than 64 tokens is
+not kept. `usage` reports the tokens skipped as cached.
 
 Server-side limits (see README "Server controls"):
 
