@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.9 — 2026-12-04
+
 - **A new conversation reuses the system text and tools of an earlier one**
   on models whose cache cannot be cut back (Inkling 2). Such a cache is only
   reusable where a copy of it was stored, and the only copy was at the end
@@ -12,6 +14,8 @@
   cache gives it up after the replies and snapshots of single conversations,
   unless such openings outnumber them. Models whose cache can be cut back
   already did this and are unchanged.
+  Measured on Inkling 2 Mini with a 12,400-token system prompt: the first
+  turn of a second conversation went from 12.8 s to 0.4 s.
 
 ## v0.2.8 — 2026-11-28
 
