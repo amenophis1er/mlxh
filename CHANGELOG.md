@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.11 — 2026-12-05
+
 - **Qwen 4 loads**, with text and images (`mlx-community/Qwen4-35B-A3B-4bit`).
   mlx-vlm 0.8.3 knows the model, but not the layout mlx-lm writes its weights
   in, which is how the conversions on Hugging Face are stored: the worker
