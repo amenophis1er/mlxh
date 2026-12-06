@@ -22,7 +22,7 @@ Supports these model families:
 
 ## Install
 
-Quick install, no clone needed (requires [uv](https://docs.astral.sh/uv/)):
+Quick install, no clone needed (requires [uv](https://docs.astral.sh/uv/) and git):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/amenophis1er/mlxh/main/install.sh | bash

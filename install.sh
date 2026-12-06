@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install mlxh into $MLXH_HOME (default ~/.mlxh) and a launcher into $MLXH_BIN
-# (default ~/.local/bin). Requires uv (https://docs.astral.sh/uv/).
+# (default ~/.local/bin). Requires uv (https://docs.astral.sh/uv/) and git.
 #
 # Works two ways:
 #   from a checkout:  ./install.sh
@@ -13,6 +13,8 @@ BIN="${MLXH_BIN:-$HOME/.local/bin}"
 SRC="$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)"
 
 command -v uv >/dev/null || { echo "error: uv is required (brew install uv)"; exit 1; }
+# One dependency (mlx-vlm) is installed from its git repository.
+git --version >/dev/null 2>&1 || { echo "error: git is required (xcode-select --install)"; exit 1; }
 
 if [ -z "$SRC" ] || [ ! -f "$SRC/pyproject.toml" ]; then
   # Not running from a checkout (e.g. curl | bash): fetch the repo tarball.
