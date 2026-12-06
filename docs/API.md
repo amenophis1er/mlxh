@@ -127,7 +127,7 @@ model's chat template when it loads (the worker log says which):
 
 | Format | Written as | Models |
 |---|---|---|
-| `qwen_xml` (default) | `<tool_call><function=NAME><parameter=KEY>…</parameter></function></tool_call>` | Qwen3.5, Bonsai, Inkling 2 |
+| `qwen_xml` (default) | `<tool_call><function=NAME><parameter=KEY>…</parameter></function></tool_call>` | Qwen3.5, Qwen 4, Bonsai, Inkling 2 |
 | `gemma4` | `<\|tool_call>call:NAME{key:<\|"\|>text<\|"\|>,n:3}<tool_call\|>` | Gemma 4 |
 | `hermes` | `<tool_call>{"name": NAME, "arguments": {…}}</tool_call>` | Qwen2.5, Hermes |
 

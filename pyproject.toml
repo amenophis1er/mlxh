@@ -22,7 +22,9 @@ classifiers = [
 dependencies = [
     "mlx>=0.32,<0.33",
     "mlx-lm==0.31.3",
-    "mlx-vlm==0.8.3",
+    # 0.8.3 plus the one commit of Neywa-Labs/mlx-vlm#2909, read at this commit: it loads
+    # Qwen 4 as mlx-lm converts it. Back to a release once one carries it.
+    "mlx-vlm @ git+https://github.com/Neywa-Labs/mlx-vlm@6f8d33d6abcee6103576ce8821cfa571a9c32ebc",
     "transformers>=5.5",
     "numpy>=2.0",
     "tokenizers>=0.21",
@@ -47,6 +49,9 @@ images = ["mflux==0.20.0"]
 
 [project.scripts]
 mlxh = "mlxh.cli:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true  # mlx-vlm above
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mlxh"]

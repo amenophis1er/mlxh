@@ -271,7 +271,7 @@ Throughput numbers from the machine this was built on are in
 
 - One generation at a time (a second concurrent API request waits, then 503s).
 - Tool calls are parsed in three formats, picked from the model's chat
-  template: Qwen-style `<tool_call>` XML (Qwen 3.5, Bonsai, Inkling 2),
+  template: Qwen-style `<tool_call>` XML (Qwen 3.5, Qwen 4, Bonsai, Inkling 2),
   Gemma 4's `<|tool_call>` and Hermes-style JSON (Qwen 2.5). Other families
   are read as Qwen XML, so their calls come back as plain text.
 - Video input is not supported; images are.

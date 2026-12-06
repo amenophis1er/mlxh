@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Qwen 4 loads**, with text and images (`mlx-community/Qwen4-35B-A3B-4bit`).
+  mlx-vlm 0.8.3 knows the model, but not the layout mlx-lm writes its weights
+  in, which is how the conversions on Hugging Face are stored: the worker
+  stopped while loading. mlxh now installs mlx-vlm 0.8.3 with the one
+  upstream change that reads that layout (Neywa-Labs/mlx-vlm#2909, not in a
+  release yet), and returns to a released mlx-vlm once one has it. Nothing
+  else in mlx-vlm differs from 0.8.3.
+  Measured on the 4-bit conversion: 32.7 GB loaded, a 13,000-token prompt
+  read in 10.5 s, and 1.3 s for another conversation with the same system
+  text. Reasoning is on or off: the levels in between that the model knows
+  are not passed on. Its prompt cache has the limits of the other models
+  served through mlx-vlm (see docs/API.md).
+
 ## v0.2.10 — 2026-12-04
 
 - **Models that also take images keep their prompt cache when memory is not
